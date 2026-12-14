@@ -1587,7 +1587,18 @@ impl<'a> Parser<'a> {
             if self.eat_punct("...") {
                 entries.push(ObjectEntry::Spread(self.assignment_expression()?));
             } else {
-                let accessor = (self.is_ident("get") || self.is_ident("set"))
+                let asynchronous = self.is_ident("async")
+                    && !self.peek_n_linebreak(1)
+                    && !self.peek_n_punct(1, "(")
+                    && !self.peek_n_punct(1, ":")
+                    && !self.peek_n_punct(1, ",")
+                    && !self.peek_n_punct(1, "}")
+                    && !self.peek_n_punct(1, "=");
+                if asynchronous {
+                    self.bump();
+                }
+                let accessor = !asynchronous
+                    && (self.is_ident("get") || self.is_ident("set"))
                     && !self.peek_n_punct(1, "(")
                     && !self.peek_n_punct(1, ":")
                     && !self.peek_n_punct(1, ",")
@@ -1602,20 +1613,22 @@ impl<'a> Parser<'a> {
                 if self.eat_punct("[") {
                     let key = self.expression()?;
                     self.expect_punct("]")?;
-                    if self.eat_punct(":") {
+                    if !asynchronous && self.eat_punct(":") {
                         entries.push(ObjectEntry::Computed(key, self.assignment_expression()?));
                     } else if self.is_punct("(") {
-                        let fun = self.method_function(None)?;
+                        let mut fun = self.method_function(None)?;
+                        fun.asynchronous = asynchronous;
                         entries.push(ObjectEntry::Computed(key, Expr::Function(fun)));
                     } else {
                         return Err(self.error_here("invalid computed object property"));
                     }
                 } else {
                     let name = self.property_name()?;
-                    if self.eat_punct(":") {
+                    if !asynchronous && self.eat_punct(":") {
                         entries.push(ObjectEntry::Property(name, self.assignment_expression()?));
                     } else if self.is_punct("(") {
-                        let fun = self.method_function(Some(name.clone()))?;
+                        let mut fun = self.method_function(Some(name.clone()))?;
+                        fun.asynchronous = asynchronous;
                         if getter {
                             entries.push(ObjectEntry::Getter(name, fun));
                         } else if setter {
@@ -1624,6 +1637,9 @@ impl<'a> Parser<'a> {
                             entries.push(ObjectEntry::Method(name, fun));
                         }
                     } else {
+                        if asynchronous {
+                            return Err(self.error_here("async object property must be a method"));
+                        }
                         if getter || setter {
                             return Err(self.error_here("accessor must have a method body"));
                         }
@@ -1911,4 +1927,59 @@ fn expr_to_pattern(expr: Expr) -> Result<Pattern, String> {
 
 pub fn parse(source: &str) -> Result<Vec<Stmt>, String> {
     Parser::new(source)?.parse_program()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_object_entries(source: &str) -> Vec<ObjectEntry> {
+        let stmts = parse(source).expect("parse program");
+        assert_eq!(stmts.len(), 1);
+        let Stmt::Expr(Expr::Object(entries)) = &stmts[0] else {
+            panic!("expected object literal expression, got {:?}", stmts[0]);
+        };
+        entries.clone()
+    }
+
+    #[test]
+    fn object_literal_supports_async_methods_and_async_properties() {
+        let entries = parse_object_entries("({ async: 1 })");
+        assert!(matches!(
+            entries.as_slice(),
+            [ObjectEntry::Property(name, Expr::Literal(Literal::Number(n)))]
+            if name == "async" && *n == 1.0
+        ));
+
+        let entries = parse_object_entries("({ async })");
+        assert!(matches!(
+            entries.as_slice(),
+            [ObjectEntry::Property(name, Expr::Ident(ident))]
+            if name == "async" && ident == "async"
+        ));
+
+        let entries = parse_object_entries("({ async foo() { return 42; } })");
+        assert!(matches!(
+            entries.as_slice(),
+            [ObjectEntry::Method(name, fun)]
+            if name == "foo" && fun.asynchronous
+        ));
+
+        let entries = parse_object_entries(r#"({ async ["bar"]() { return 7; } })"#);
+        assert!(matches!(
+            entries.as_slice(),
+            [ObjectEntry::Computed(_, Expr::Function(fun))]
+            if fun.asynchronous
+        ));
+
+        let entries = parse_object_entries("({ async() { return 1; }, async get() { return 9; } })");
+        assert!(matches!(
+            entries.as_slice(),
+            [
+                ObjectEntry::Method(name1, fun1),
+                ObjectEntry::Method(name2, fun2),
+            ]
+            if name1 == "async" && !fun1.asynchronous && name2 == "get" && fun2.asynchronous
+        ));
+    }
 }
