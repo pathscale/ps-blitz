@@ -1,7 +1,6 @@
 use super::buffer::{ArrayBuffer, TypedArray};
 use super::message::message_channel;
 use super::*;
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 

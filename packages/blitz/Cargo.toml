@@ -4,7 +4,7 @@
 name = "ps-blitz"
 description = "High-level APIs for rendering HTML with Blitz"
 documentation = "https://docs.rs/blitz"
-version.workspace = true
+version = "0.7.2"
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
