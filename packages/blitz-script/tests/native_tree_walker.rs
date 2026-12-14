@@ -130,3 +130,19 @@ fn recursive_filter_errors_preserve_the_cursor_and_release_the_guard() {
         check(walker.nextNode() === first, "the guard is cleared after a throw");
     "#);
 }
+
+#[test]
+fn user_timing_resolves_latest_mark_and_clears_each_entry_type_separately() {
+    run(r#"
+        performance.mark("a", {startTime: 1});
+        performance.mark("a", {startTime: 4});
+        performance.mark("b", {startTime: 9});
+        var m = performance.measure("elapsed", "a", "b");
+        check(m.startTime === 4 && m.duration === 5, "latest mark");
+        performance.clearMarks("a");
+        check(performance.getEntriesByName("elapsed").length === 1, "preserve measure");
+        performance.clearMeasures();
+        check(performance.getEntriesByType("measure").length === 0, "clear measure");
+        check(performance.getEntriesByName("b").length === 1, "preserve mark");
+    "#);
+}

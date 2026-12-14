@@ -707,6 +707,8 @@ impl<B: RuntimeBridge> Guest<B> {
                     key,
                     "now"
                         | "mark"
+                        | "measure"
+                        | "clearMeasures"
                         | "getEntries"
                         | "getEntriesByType"
                         | "getEntriesByName"
@@ -774,16 +776,79 @@ impl<B: RuntimeBridge> Guest<B> {
                 )?;
                 Some(Value::Undefined)
             }
-            "Web.Performance.mark" => {
-                let start = self
+            "Web.Performance.mark" | "Web.Performance.measure" => {
+                let now = self
                     .web_call(doc, "Web.Performance.now", this.clone(), Vec::new(), false)?
                     .unwrap_or(Value::Number(0.0));
-                let entry = web_object("PerformanceMark");
-                entry.put("name", arg(&args, 0));
-                entry.put("entryType", Value::string("mark"));
-                entry.put("startTime", start);
-                entry.put("duration", Value::Number(0.0));
                 let mut entries = this.get("entries").items();
+                let now = builtins::number(&now);
+                let options = arg(&args, 1);
+                let point = |value: Value, fallback: f64| -> Result<f64> {
+                    match value {
+                        Value::Undefined => Ok(fallback),
+                        Value::Number(n) if n >= 0.0 && n.is_finite() => Ok(n),
+                        Value::Number(_) => Err(Error::type_error("invalid timestamp")),
+                        _ => {
+                            let mark = value.text();
+                            entries
+                                .iter()
+                                .rev()
+                                .find(|entry| {
+                                    entry.get("entryType").text() == "mark"
+                                        && entry.get("name").text() == mark
+                                })
+                                .map(|entry| builtins::number(&entry.get("startTime")))
+                                .ok_or_else(|| Error::syntax("unknown performance mark"))
+                        }
+                    }
+                };
+                let (kind, ty, start, duration) = if name == "Web.Performance.mark" {
+                    (
+                        "PerformanceMark",
+                        "mark",
+                        point(options.get("startTime"), now)?,
+                        0.0,
+                    )
+                } else {
+                    let (from, to, span) = if matches!(options, Value::Object(_)) {
+                        if !matches!(arg(&args, 2), Value::Undefined) {
+                            return Err(Error::type_error("end mark with measure options"));
+                        }
+                        (
+                            options.get("start"),
+                            options.get("end"),
+                            options.get("duration"),
+                        )
+                    } else {
+                        (options.clone(), arg(&args, 2), Value::Undefined)
+                    };
+                    let mut start = point(from.clone(), 0.0)?;
+                    let mut end = point(to.clone(), now)?;
+                    if !matches!(span, Value::Undefined) {
+                        let duration = point(span, 0.0)?;
+                        match (from, to) {
+                            (Value::Undefined, Value::Undefined) => {
+                                return Err(Error::type_error("duration needs a start or end"));
+                            }
+                            (Value::Undefined, _) => start = end - duration,
+                            (_, Value::Undefined) => end = start + duration,
+                            _ => return Err(Error::type_error("overdetermined measure")),
+                        }
+                    }
+                    ("PerformanceMeasure", "measure", start, end - start)
+                };
+                let entry = web_object(kind);
+                entry.put("name", Value::string(arg(&args, 0).text()));
+                entry.put("entryType", Value::string(ty));
+                entry.put("startTime", Value::Number(start));
+                entry.put("duration", Value::Number(duration));
+                entry.put(
+                    "detail",
+                    match options.get("detail") {
+                        Value::Undefined => Value::Null,
+                        detail => detail,
+                    },
+                );
                 entries.push(entry.clone());
                 if entries.len() > MAX_WEB_ITEMS {
                     return Err(Error::new(
@@ -814,13 +879,18 @@ impl<B: RuntimeBridge> Guest<B> {
                     .collect();
                 Some(Value::array(entries))
             }
-            "Web.Performance.clearMarks" => {
+            "Web.Performance.clearMarks" | "Web.Performance.clearMeasures" => {
+                let ty = if name == "Web.Performance.clearMarks" {
+                    "mark"
+                } else {
+                    "measure"
+                };
                 let entries = this
                     .get("entries")
                     .items()
                     .into_iter()
                     .filter(|entry| {
-                        entry.get("entryType").text() != "mark"
+                        entry.get("entryType").text() != ty
                             || (!args.is_empty() && !entry.get("name").same(&arg(&args, 0)))
                     })
                     .collect();

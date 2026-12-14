@@ -2,7 +2,7 @@
 name = "ps-blitz-script"
 description = "Engine-neutral script execution and document contracts for Blitz"
 documentation = "https://docs.rs/ps-blitz-script"
-version = "0.7.3"
+version = "0.7.4"
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
