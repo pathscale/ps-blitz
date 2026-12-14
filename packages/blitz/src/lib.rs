@@ -134,7 +134,7 @@ fn launch_internal(
     application.add_window(window);
 
     // Run event loop
-    event_loop.run_app(application).unwrap()
+    event_loop.run_app(Box::new(application)).unwrap()
 }
 
 #[cfg(feature = "net")]
@@ -150,8 +150,8 @@ fn create_net_provider(proxy: BlitzShellProxy) -> Arc<EnabledNetProvider> {
         use blitz_traits::net::DummyNetProvider;
 
         // This isn't used without the net feature, so ignore it here to not
-        // get unnused warnings.
-        let _ = event_loop;
+        // get unused warnings.
+        let _ = proxy;
         Arc::new(DummyNetProvider::default())
     };
 

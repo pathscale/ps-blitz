@@ -240,5 +240,5 @@ pub fn launch_cfg_with_props<P: Clone + 'static, M: 'static>(
     let application = DioxusNativeApplication::new(proxy, event_queue, config);
 
     // Run event loop
-    event_loop.run_app(application).unwrap();
+    event_loop.run_app(Box::new(application)).unwrap();
 }
