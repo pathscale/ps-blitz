@@ -810,6 +810,9 @@ impl<B: RuntimeBridge> Guest<B> {
                 "String" | "StringPrototype" => Ok(Some(Value::Number(
                     receiver.text().encode_utf16().count() as f64,
                 ))),
+                "Function" | "Native" | "BoundFunction" => {
+                    Ok(Some(Value::Number(self.function_length(receiver) as f64)))
+                }
                 _ => Ok(None),
             };
         }
@@ -2751,5 +2754,95 @@ impl<B: RuntimeBridge> Guest<B> {
             _ => return Err(Error::type_error("unknown weak collection operation")),
         };
         Ok(Some(result))
+    }
+
+    pub(super) fn function_length(&self, receiver: &Value) -> usize {
+        let mut current = receiver.clone();
+        let mut bound_count = 0usize;
+        for _ in 0..64 {
+            let Some(object) = current.as_object() else {
+                return 0;
+            };
+            let (function, native_name) = {
+                let borrowed = object.borrow();
+                (borrowed.function.clone(), borrowed.native.clone())
+            };
+            if let Some(fun) = function {
+                let arity = fun
+                    .params
+                    .iter()
+                    .take_while(|param| {
+                        !matches!(
+                            param,
+                            super::syntax::Pattern::Default(_, _)
+                                | super::syntax::Pattern::Rest(_)
+                        )
+                    })
+                    .count();
+                return arity.saturating_sub(bound_count);
+            }
+            if let Some(name) = native_name {
+                if let Some(id) = name.strip_prefix("Function.bound.") {
+                    if let Some(bound) = bound_call(&self.global.get("\0bound_function_registry").get(id)) {
+                        bound_count = bound_count.saturating_add(bound.args.len());
+                        current = bound.target;
+                        continue;
+                    }
+                }
+                return 0;
+            }
+            if current.get("__native").text() == "Function.bound" {
+                bound_count = bound_count.saturating_add(current.get("__bound_args").items().len());
+                current = current.get("__bound_target");
+                continue;
+            }
+            return 0;
+        }
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    struct NoopBridge;
+    impl RuntimeBridge for NoopBridge {}
+
+    #[test]
+    fn function_length_tracks_formal_parameters_and_bind() {
+        let mut document = HtmlDocument::from_html("", DocumentConfig::default()).into();
+        let mut guest = Guest::new(NoopBridge);
+        let result = guest
+            .evaluate(
+                &mut document,
+                r#"
+                const lenArrow = ((a, b) => a).length;
+                const lenDefaultRest = (function(a, b = 1, ...c) {}).length;
+                const lenEmpty = (function() {}).length;
+                const lenRestOnly = ((...args) => args).length;
+                const lenBound = ((a, b, c) => a).bind(null, 1).length;
+                const lenBoundClamped = ((a, b) => a).bind(null, 1, 2, 3).length;
+                const lenBoundChained = ((a, b, c, d) => a).bind(null, 1).bind(null, 2).length;
+                const lenNative = (() => {}).toString.length;
+                const descLen = Object.getOwnPropertyDescriptor((a, b) => a, "length");
+                lenArrow === 2
+                    && lenDefaultRest === 1
+                    && lenEmpty === 0
+                    && lenRestOnly === 0
+                    && lenBound === 2
+                    && lenBoundClamped === 0
+                    && lenBoundChained === 2
+                    && lenNative === 0
+                    && ((x) => x).length > 0
+                    && descLen.value === 2
+                    && descLen.writable === false
+                    && descLen.enumerable === false;
+                "#,
+            )
+            .unwrap();
+        assert!(matches!(result, Value::Bool(true)), "{result:?}");
     }
 }

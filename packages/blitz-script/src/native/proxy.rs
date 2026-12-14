@@ -313,6 +313,19 @@ impl<B: RuntimeBridge> Guest<B> {
             descriptor.put("configurable", Value::Bool(false));
             return Ok(descriptor);
         }
+        if key == "length"
+            && matches!(object.kind.as_str(), "Function" | "Native" | "BoundFunction")
+        {
+            let frozen = object.frozen;
+            drop(object);
+            let length = self.function_length(target);
+            let descriptor = Value::object("Object");
+            descriptor.put("value", Value::Number(length as f64));
+            descriptor.put("writable", Value::Bool(false));
+            descriptor.put("enumerable", Value::Bool(false));
+            descriptor.put("configurable", Value::Bool(!frozen));
+            return Ok(descriptor);
+        }
         Ok(Value::Undefined)
     }
 
