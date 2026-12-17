@@ -32,11 +32,15 @@ cache = [
     "dep:httpdate",
 ]
 tracing = ["dep:tracing"]
-# Off by default. Accept RSA certificate chains and RSA-PSS handshake
-# signatures, and offer TLS_AES_128_GCM_SHA256 after ChaCha20-Poly1305, for
-# servers that cannot meet the house ChaCha20 + ECC policy. The configuration is
-# fixed at build time; no connection switches profile after a failure.
-legacy-bullshit = ["dep:legacy-bullshit", "ps-rustcrypto/rsa-pss"]
+# Off by default. Verify RSA certificate chains and RSA-PSS handshake
+# signatures (through legacy-bullshit, inside ps-rustcrypto). The offered cipher
+# suites stay ChaCha20-Poly1305 only.
+rsa-verify = ["ps-rustcrypto/rsa-pss"]
+# Off by default. `rsa-verify`, and offer TLS_AES_128_GCM_SHA256 after
+# ChaCha20-Poly1305, for servers that cannot meet the house ChaCha20 policy. The
+# configuration is fixed at build time; no connection switches profile after a
+# failure.
+legacy-bullshit = ["rsa-verify", "dep:legacy-bullshit"]
 
 [dependencies]
 # Blitz dependencies
