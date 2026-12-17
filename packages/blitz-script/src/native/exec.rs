@@ -2,7 +2,6 @@ use super::syntax::*;
 use super::*;
 use std::rc::{Rc, Weak};
 
-const MAX_SOURCE_BYTES: usize = 1_048_576;
 const MAX_CALL_DEPTH: usize = 256;
 const MAX_AWAIT_POLLS: usize = 1_024;
 pub(super) const MAX_ARRAY_LENGTH: usize = 65_536;
@@ -102,9 +101,6 @@ impl<B: RuntimeBridge> Guest<B> {
         let _scope = super::value::HeapScope::enter(&self.heap);
         if self.disposed {
             return Err(Error::new("InvalidStateError", "guest has been disposed"));
-        }
-        if source.len() > MAX_SOURCE_BYTES {
-            return Err(Error::syntax("source exceeds the execution size limit"));
         }
         let program = parse(source).map_err(Error::syntax)?;
         let env = Rc::clone(&self.env);
