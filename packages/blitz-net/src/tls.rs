@@ -181,7 +181,7 @@ fn info(message: std::fmt::Arguments<'_>) {
 const DNS_ATTEMPTS: u32 = 4;
 /// A fresh answer is reused without asking again: a page opens many fetches to one
 /// host at once, and a burst of identical lookups is what a VPN resolver drops.
-const DNS_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+const DNS_FRESH: std::time::Duration = std::time::Duration::from_secs(300);
 /// An older answer still beats failing the fetch when every new lookup is lost.
 const DNS_STALE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
@@ -208,6 +208,28 @@ pub(super) async fn resolve_addresses(
     initiator: &blitz_traits::net::Initiator,
 ) -> Result<Vec<nagoya::reactor::socket::Addr>, Error> {
     let key = (origin.host.clone(), origin.port);
+    if let Some(addresses) = cached_answer(&key, DNS_FRESH) {
+        validate_resolved_addresses(&addresses, initiator)?;
+        return Ok(addresses);
+    }
+    // One lookup per host at a time: a page asks for many resources on one host at
+    // once, and each used to miss the cache and send its own query. Later callers wait
+    // for the first and take its cached answer.
+    let gate = {
+        static GATES: std::sync::OnceLock<
+            Mutex<std::collections::HashMap<(String, u16), Arc<nagoya::sync::Semaphore>>>,
+        > = std::sync::OnceLock::new();
+        let mut gates = GATES
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| Error::Dns("resolver gate poisoned".to_owned()))?;
+        Arc::clone(
+            gates
+                .entry((origin.host.to_string(), origin.port))
+                .or_insert_with(|| Arc::new(nagoya::sync::Semaphore::new(1))),
+        )
+    };
+    let _permit = gate.acquire().await;
     if let Some(addresses) = cached_answer(&key, DNS_FRESH) {
         validate_resolved_addresses(&addresses, initiator)?;
         return Ok(addresses);
