@@ -329,9 +329,7 @@ impl H1Client {
         hop: usize,
         key: &Origin,
     ) -> Result<Option<FetchResponse>, Error> {
-        if request
-            .initiator
-            .allows_credentials(&request.url, request.credentials)
+        if request.allows_credentials()
             && let Some(jar) = &self.cookies
         {
             jar.store_from_response(&request.url, &wire.headers);
@@ -461,10 +459,7 @@ impl H1Client {
         for name in ["cookie", "cookie2", "proxy-authorization"] {
             headers.remove(name);
         }
-        if request
-            .initiator
-            .allows_credentials(&request.url, request.credentials)
-        {
+        if request.allows_credentials() {
             if let Some(jar) = &self.cookies
                 && let Some(cookie) = jar.cookies_header(&request.url)
             {

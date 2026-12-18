@@ -78,6 +78,7 @@ pub struct FetchRequest {
     pub credentials: crate::resource_policy::Credentials,
     redirect_origin: Option<OriginKey>,
     return_redirects: bool,
+    credentials_for_url: bool,
 }
 
 impl FetchRequest {
@@ -93,6 +94,7 @@ impl FetchRequest {
             credentials: crate::resource_policy::Credentials::default(),
             redirect_origin: None,
             return_redirects: false,
+            credentials_for_url: false,
         }
     }
 
@@ -119,6 +121,36 @@ impl FetchRequest {
     pub fn return_redirects(mut self) -> Self {
         self.return_redirects = true;
         self
+    }
+
+    /// The embedder vouches that this request carries its own URL's cookies
+    /// (the cookie jar still applies its own rules), instead of only the
+    /// initiating document's origin. For a document navigation, where a
+    /// sign-in redirecting across origins must carry and receive each origin's
+    /// cookies, and for a `credentials: include` request the embedder found
+    /// same-site with its document.
+    pub fn credentials_for_url(mut self) -> Self {
+        self.credentials_for_url = true;
+        self
+    }
+
+    /// Set or clear [`Self::credentials_for_url`] for one redirect hop.
+    pub fn set_credentials_for_url(&mut self, on: bool) {
+        self.credentials_for_url = on;
+    }
+
+    pub fn has_credentials_for_url(&self) -> bool {
+        self.credentials_for_url
+    }
+
+    /// Whether cookies go with this request (and its response may set them).
+    pub fn allows_credentials(&self) -> bool {
+        if self.credentials_for_url {
+            self.credentials != crate::resource_policy::Credentials::Omit
+                && matches!(self.url.scheme(), "http" | "https")
+        } else {
+            self.initiator.allows_credentials(&self.url, self.credentials)
+        }
     }
 
     pub fn returns_redirects(&self) -> bool {
