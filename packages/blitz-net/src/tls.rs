@@ -179,13 +179,42 @@ fn info(message: std::fmt::Arguments<'_>) {
 }
 
 const DNS_ATTEMPTS: u32 = 4;
+/// A fresh answer is reused without asking again: a page opens many fetches to one
+/// host at once, and a burst of identical lookups is what a VPN resolver drops.
+const DNS_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+/// An older answer still beats failing the fetch when every new lookup is lost.
+const DNS_STALE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+type DnsAnswer = (std::time::Instant, Vec<nagoya::reactor::socket::Addr>);
+
+fn dns_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(std::sync::Arc<str>, u16), DnsAnswer>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(std::sync::Arc<str>, u16), DnsAnswer>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn cached_answer(
+    key: &(std::sync::Arc<str>, u16),
+    max_age: std::time::Duration,
+) -> Option<Vec<nagoya::reactor::socket::Addr>> {
+    let cache = dns_cache().lock().ok()?;
+    let (at, addresses) = cache.get(key)?;
+    (at.elapsed() <= max_age).then(|| addresses.clone())
+}
 
 pub(super) async fn resolve_addresses(
     origin: &Origin,
     initiator: &blitz_traits::net::Initiator,
 ) -> Result<Vec<nagoya::reactor::socket::Addr>, Error> {
+    let key = (origin.host.clone(), origin.port);
+    if let Some(addresses) = cached_answer(&key, DNS_FRESH) {
+        validate_resolved_addresses(&addresses, initiator)?;
+        return Ok(addresses);
+    }
     // A lookup lost to a dropped UDP answer fails the whole fetch (a page's script among
-    // them), so a failed or empty answer is asked again a few times before giving up.
+    // them), so a failed or empty answer is asked again a few times before giving up,
+    // then falls back to the last good answer for this host.
     let mut attempt = 0;
     let addresses = loop {
         attempt += 1;
@@ -202,9 +231,15 @@ pub(super) async fn resolve_addresses(
                 // Concurrent lookups of one host can fail together; space the retries.
                 nagoya::sleep(std::time::Duration::from_millis(150 * u64::from(attempt))).await;
             }
+            Ok(_) | Err(Error::Dns(_)) if cached_answer(&key, DNS_STALE).is_some() => {
+                break cached_answer(&key, DNS_STALE).unwrap_or_default();
+            }
             other => break other?,
         }
     };
+    if let Ok(mut cache) = dns_cache().lock() {
+        cache.insert(key, (std::time::Instant::now(), addresses.clone()));
+    }
 
     // Return the checked candidates to the transport, which dials these
     // socket addresses directly without resolving the hostname again.
