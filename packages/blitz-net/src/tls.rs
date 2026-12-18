@@ -226,6 +226,16 @@ pub(super) async fn resolve_addresses(
         .await
         .ok_or_else(|| Error::Dns("resolver task was cancelled".to_owned()))?;
         match result {
+            // A and AAAA go out as separate datagrams, so losing one leaves half an
+            // answer. With only the v6 half on a machine without a v6 route every
+            // connect fails, and the cache would keep that for DNS_FRESH. A v6-only
+            // answer is asked once more; a host that really has no A record keeps it.
+            Ok(addresses)
+                if attempt == 1
+                    && !addresses.is_empty()
+                    && !addresses
+                        .iter()
+                        .any(|address| matches!(address, nagoya::reactor::socket::Addr::V4(..))) => {}
             Ok(addresses) if !addresses.is_empty() => break addresses,
             Ok(_) | Err(Error::Dns(_)) if attempt < DNS_ATTEMPTS => {
                 // Concurrent lookups of one host can fail together; space the retries.
@@ -276,9 +286,14 @@ async fn connect(
         "net {}: new connection #{} (tls {})",
         origin.host, stats.connections, origin.tls
     ));
-    nagoya::net::connect_any(addresses, handle)
-        .await
-        .map_err(|error| Error::Io(error.to_string()))
+    nagoya::net::connect_any(addresses, handle).await.map_err(|error| {
+        // No address took the connection, so the answer itself may be the fault
+        // (half of it lost, or stale). Drop it so the next fetch asks again.
+        if let Ok(mut cache) = dns_cache().lock() {
+            cache.remove(&(origin.host.clone(), origin.port));
+        }
+        Error::Io(format!("connect ({} address(es)): {error}", addresses.len()))
+    })
 }
 
 /// One TLS connection attempt, retaining the reason for any policy refusal.
