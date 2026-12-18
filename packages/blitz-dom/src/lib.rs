@@ -104,8 +104,8 @@ pub use crate::node::{
 pub use blitz_traits::node_id::NodeId;
 pub use config::{DocumentConfig, StyleThreading};
 pub use document::{
-    AnimationPacing, BaseDocument, DocGuard, DocGuardMut, Document, PlainDocument,
-    PreClickActivation,
+    AnimationPacing, BaseDocument, CssAnimationEvent, DocGuard, DocGuardMut, Document,
+    PlainDocument, PreClickActivation,
 };
 /// Per-resolve layout counters. Present only with `log-phase-times`, which is
 /// the same feature that pays for the counting.

@@ -197,6 +197,17 @@ pub trait Document: Any + 'static {
     }
 }
 
+/// One CSS transition or animation event for script to dispatch at `node`
+/// (it bubbles, is not cancelable). `name` is the transition's property or the
+/// animation's name; `elapsed` is `elapsedTime` in seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CssAnimationEvent {
+    pub node: NodeId,
+    pub event_type: &'static str,
+    pub name: String,
+    pub elapsed: f64,
+}
+
 /// What the pre-click activation steps changed, so a cancelled click can put
 /// it back. Produced by [`BaseDocument::run_pre_click_activation`].
 #[derive(Debug, Clone, PartialEq)]
@@ -325,6 +336,11 @@ pub struct BaseDocument {
     /// runtime last took them, each with whether it was open before its first change. The
     /// HTML toggle task coalesces per element, so an element is listed once.
     details_toggles: Vec<(NodeId, bool)>,
+    /// CSS transition and animation events (transitionrun/start/end/cancel,
+    /// animationstart/iteration/end/cancel) recorded while styles were ticked, for the
+    /// script runtime to dispatch. Pages wait on these to finish a step (Google's
+    /// sign-in slides between steps and arms its form on `transitionend`).
+    pub(crate) css_animation_events: Vec<CssAnimationEvent>,
     /// Bumped whenever the stylist device changes (viewport size, scale or colour scheme),
     /// so script can skip re-evaluating media queries while it stays the same.
     viewport_generation: u64,
@@ -761,6 +777,7 @@ impl BaseDocument {
             mutator_depth: 0,
             mutator_redraw_pending: false,
             details_toggles: Vec::new(),
+            css_animation_events: Vec::new(),
             viewport_generation: 0,
             style_revision: 0,
             layout_revision: 0,
@@ -5595,6 +5612,57 @@ impl BaseDocument {
     /// The `<details>` toggles recorded since the last call, each with its old open state.
     pub fn take_details_toggles(&mut self) -> Vec<(NodeId, bool)> {
         std::mem::take(&mut self.details_toggles)
+    }
+
+    /// The animation-clock time (seconds, as passed to `resolve`) at which the next CSS
+    /// transition or animation starts, iterates or ends, so a host that sleeps between
+    /// turns can wake exactly then instead of ticking every frame. Events already queued
+    /// for script report the last resolve time, meaning "now". `None` while nothing is due.
+    pub fn next_css_event_time(&self) -> Option<f64> {
+        if !self.css_animation_events.is_empty() {
+            return Some(self.last_resolve_animation_time);
+        }
+        if !self.css_animation_ticks_enabled || !self.has_active_animations {
+            return None;
+        }
+        let mut next: Option<f64> = None;
+        let mut consider = |time: f64| {
+            if time.is_finite() {
+                next = Some(next.map_or(time, |current: f64| current.min(time)));
+            }
+        };
+        let sets = self.animations.sets.read();
+        for set in sets.values() {
+            for transition in set.transitions.iter() {
+                match transition.state {
+                    AnimationState::Pending => consider(transition.start_time),
+                    AnimationState::Running => consider(
+                        transition.start_time + transition.property_animation.duration,
+                    ),
+                    _ => {}
+                }
+            }
+            for animation in set.animations.iter() {
+                match animation.state {
+                    AnimationState::Pending => consider(animation.started_at),
+                    AnimationState::Running => {
+                        consider(animation.started_at + animation.current_iteration_duration())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        next
+    }
+
+    /// Whether CSS transition or animation events are waiting for script.
+    pub fn has_pending_css_animation_events(&self) -> bool {
+        !self.css_animation_events.is_empty()
+    }
+
+    /// The CSS transition and animation events recorded since the last call, in order.
+    pub fn take_css_animation_events(&mut self) -> Vec<CssAnimationEvent> {
+        std::mem::take(&mut self.css_animation_events)
     }
 
     /// Update the raw content handler state at the attribute mutation boundary.

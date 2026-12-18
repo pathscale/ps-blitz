@@ -61,6 +61,17 @@ use style::values::computed::text::TextAlign as StyloTextAlign;
 // Keep parallel traversals from overlapping their worker-local Stylo caches.
 static PARALLEL_STYLO_TRAVERSAL: Mutex<()> = Mutex::new(());
 
+/// Bounded: a page that never drains (no script runtime) must not grow the queue.
+const MAX_PENDING_CSS_ANIMATION_EVENTS: usize = 4096;
+
+/// A transition's `propertyName`, as CSS spells it (`--name` for a custom property).
+fn transition_property_name(transition: &style::animation::Transition) -> String {
+    match transition.property_animation.property_id() {
+        style::properties::PropertyDeclarationId::Longhand(id) => id.name().to_owned(),
+        style::properties::PropertyDeclarationId::Custom(name) => format!("--{name}"),
+    }
+}
+
 impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
         self.ensure_default_ua_stylesheet();
@@ -91,6 +102,7 @@ impl crate::document::BaseDocument {
             .process_style(root, Some(&self.snapshots));
 
         // Mark actively animating nodes as dirty
+        let mut fired: Vec<crate::CssAnimationEvent> = Vec::new();
         let mut sets = self.animations.sets.write();
         for (key, set) in sets.iter_mut() {
             let node_id = NodeId::from_u64(key.node.id() as u64);
@@ -118,26 +130,54 @@ impl crate::document::BaseDocument {
             self.nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
 
             for animation in set.animations.iter_mut() {
+                let animation_name = animation.name.to_string();
+                let event = |event_type, elapsed| crate::CssAnimationEvent {
+                    node: node_id,
+                    event_type,
+                    name: animation_name.clone(),
+                    elapsed,
+                };
                 if animation.state == AnimationState::Pending && animation.started_at <= now {
                     animation.state = AnimationState::Running;
+                    fired.push(event("animationstart", 0.0));
                 }
-                animation.iterate_if_necessary(now);
+                if animation.iterate_if_necessary(now) {
+                    fired.push(event("animationiteration", (now - animation.started_at).max(0.0)));
+                }
 
                 if animation.state == AnimationState::Running && animation.has_ended(now) {
                     animation.state = AnimationState::Finished;
+                    fired.push(event("animationend", (now - animation.started_at).max(0.0)));
                 }
             }
 
             for transition in set.transitions.iter_mut() {
+                let property = transition_property_name(transition);
+                let duration = transition.property_animation.duration;
                 if transition.state == AnimationState::Pending && transition.start_time <= now {
                     transition.state = AnimationState::Running;
+                    fired.push(crate::CssAnimationEvent {
+                        node: node_id,
+                        event_type: "transitionstart",
+                        name: property.clone(),
+                        elapsed: 0.0,
+                    });
                 }
                 if transition.state == AnimationState::Running && transition.has_ended(now) {
                     transition.state = AnimationState::Finished;
+                    fired.push(crate::CssAnimationEvent {
+                        node: node_id,
+                        event_type: "transitionend",
+                        name: property,
+                        elapsed: duration,
+                    });
                 }
             }
         }
         drop(sets);
+        for event in fired {
+            if self.css_animation_events.len() < MAX_PENDING_CSS_ANIMATION_EVENTS { self.css_animation_events.push(event); }
+        }
 
         // Build the style context used by the style traversal
         let context = SharedStyleContext {
@@ -187,8 +227,36 @@ impl crate::document::BaseDocument {
         }
         self.snapshots.clear();
 
+        let mut fired: Vec<crate::CssAnimationEvent> = Vec::new();
         let mut sets = self.animations.sets.write();
-        for set in sets.values_mut() {
+        for (key, set) in sets.iter_mut() {
+            let node_id = NodeId::from_u64(key.node.id() as u64);
+            // Created by this traversal: transitionrun. Replaced or removed: *cancel.
+            for transition in set.transitions.iter() {
+                let event_type = if transition.state == AnimationState::Canceled {
+                    "transitioncancel"
+                } else if transition.is_new {
+                    "transitionrun"
+                } else {
+                    continue;
+                };
+                fired.push(crate::CssAnimationEvent {
+                    node: node_id,
+                    event_type,
+                    name: transition_property_name(transition),
+                    elapsed: 0.0,
+                });
+            }
+            for animation in set.animations.iter() {
+                if animation.state == AnimationState::Canceled {
+                    fired.push(crate::CssAnimationEvent {
+                        node: node_id,
+                        event_type: "animationcancel",
+                        name: animation.name.to_string(),
+                        elapsed: 0.0,
+                    });
+                }
+            }
             set.clear_canceled_animations();
             for animation in set.animations.iter_mut() {
                 animation.is_new = false;
@@ -199,6 +267,10 @@ impl crate::document::BaseDocument {
         }
         sets.retain(|_, state| !state.is_empty());
         self.has_active_animations = sets.values().any(|state| state.needs_animation_ticks());
+        drop(sets);
+        for event in fired {
+            if self.css_animation_events.len() < MAX_PENDING_CSS_ANIMATION_EVENTS { self.css_animation_events.push(event); }
+        }
 
         // Maybe run garbage collection. Stylo has internal to determine whether to run or not.
         self.stylist.rule_tree().maybe_gc();
