@@ -215,6 +215,7 @@ pub(super) async fn resolve_addresses(
     // A lookup lost to a dropped UDP answer fails the whole fetch (a page's script among
     // them), so a failed or empty answer is asked again a few times before giving up,
     // then falls back to the last good answer for this host.
+    let dns_started = std::time::Instant::now();
     let mut attempt = 0;
     let addresses = loop {
         attempt += 1;
@@ -247,6 +248,12 @@ pub(super) async fn resolve_addresses(
             other => break other?,
         }
     };
+    info(format_args!(
+        "net {}: dns {} ms ({} address(es), {attempt} attempt(s))",
+        origin.host,
+        dns_started.elapsed().as_millis(),
+        addresses.len()
+    ));
     if let Ok(mut cache) = dns_cache().lock() {
         cache.insert(key, (std::time::Instant::now(), addresses.clone()));
     }
@@ -303,15 +310,23 @@ async fn handshake(
     config: Arc<ClientConfig>,
     addresses: &[nagoya::reactor::socket::Addr],
 ) -> Result<Box<TlsSession<TcpStream>>, Error> {
+    let connect_started = std::time::Instant::now();
     let stream = connect(origin, handle, addresses).await?;
+    let connect_ms = connect_started.elapsed().as_millis();
     let name = ServerName::try_from(origin.host.to_string())
         .map_err(|_| Error::InvalidRequest("invalid TLS server name"))?;
     let session =
         ClientConnection::new(config, name).map_err(|error| Error::Tls(error.to_string()))?;
     let mut tls = TlsSession::client(stream, session);
+    let tls_started = std::time::Instant::now();
     if let Err(errno) = tls.handshake().await {
         return Err(handshake_failure(tls.tls_error(), errno));
     }
+    info(format_args!(
+        "net {}: connect {connect_ms} ms, tls {} ms",
+        origin.host,
+        tls_started.elapsed().as_millis()
+    ));
     if tls
         .alpn_protocol()
         .is_some_and(|protocol| protocol != b"http/1.1" && protocol != b"h2")
