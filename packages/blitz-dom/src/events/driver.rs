@@ -299,9 +299,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
             UiEvent::KeyUp(data) => {
                 self.handle_dom_event(DomEvent::new(target, DomEventData::KeyUp(data)))
             }
-            UiEvent::KeyDown(data) => {
-                self.handle_dom_event(DomEvent::new(target, DomEventData::KeyDown(data)))
-            }
+            UiEvent::KeyDown(data) => self.handle_key_down(target, data),
             UiEvent::Ime(data) => {
                 self.handle_dom_event(DomEvent::new(target, DomEventData::Ime(data)))
             }
@@ -321,6 +319,35 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
 
     pub fn handle_dom_event(&mut self, event: DomEvent) {
         self.queue.push_back(event);
+        self.process_queue();
+    }
+
+    /// `keydown`, then the legacy `keypress` a key that produces a character (or Enter)
+    /// also fires, then the default action (typing the key) unless either was cancelled.
+    /// Pages submit search boxes and forms from `keypress`; without it Enter only ever
+    /// reaches the text control and types a line break.
+    fn handle_key_down(&mut self, target: NodeId, data: blitz_traits::events::BlitzKeyEvent) {
+        use keyboard_types::{Key, Modifiers};
+        let fires_keypress = !data.is_composing
+            && !data.modifiers.intersects(Modifiers::CONTROL | Modifiers::META)
+            && match &data.key {
+                Key::Enter => true,
+                Key::Character(text) => !text.is_empty(),
+                _ => false,
+            };
+        let mut key_event = DomEvent::new(target, DomEventData::KeyDown(data.clone()));
+        let mut event_state = self.run_handler_event(&mut key_event, EventState::default());
+        // A keydown listener can remove the target; keypress then has nowhere to go.
+        if fires_keypress
+            && !event_state.is_cancelled()
+            && self.doc.inner().get_node(target).is_some()
+        {
+            let mut press_event = DomEvent::new(target, DomEventData::KeyPress(data));
+            event_state = self.run_handler_event(&mut press_event, event_state);
+        }
+        if !event_state.is_cancelled() && self.doc.inner().get_node(target).is_some() {
+            self.run_default_action(&mut key_event);
+        }
         self.process_queue();
     }
 
