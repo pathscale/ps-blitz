@@ -124,6 +124,10 @@ impl BaseDocument {
             teardown: None,
             subdocument_depth: self.subdocument_depth + 1,
             iframe_owner: Some(node_id),
+            iframe_name: self
+                .get_node(node_id)
+                .and_then(|node| node.attr(local_name!("name")))
+                .map(str::to_owned),
             // Process-wide, already set by the parent if it had one.
             family_fallback: None,
         })

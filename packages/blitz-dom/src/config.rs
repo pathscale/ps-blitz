@@ -77,6 +77,9 @@ pub struct DocumentConfig {
     /// The embedder keys the frame's browsing context on it, so a parent script
     /// and the frame's own scripts agree on which window is which.
     pub iframe_owner: Option<NodeId>,
+    /// For an `<iframe>` sub-document, the `name` attribute of its `<iframe>`
+    /// when the document was loaded: the initial `window.name` of the frame.
+    pub iframe_name: Option<String>,
     /// Maps a CSS family name to a family the embedder registered in `font_ctx`, tried
     /// after the author name. Process-wide: the first document that sets it wins. See
     /// [`font_fallback`](crate::font_fallback).
