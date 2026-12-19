@@ -555,7 +555,54 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_> {
     }
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
-        let node_id = crate::taffy_node_id(self.ctx.cells[usize::from(node_id)].node_id);
+        let cell = &self.ctx.cells[usize::from(node_id)];
+        let dom_id = cell.node_id;
+        let node_id = crate::taffy_node_id(dom_id);
+        // `vertical-align: middle | bottom` on a cell whose content is a single
+        // inline formatting context. Block content is aligned by the block's
+        // `align-content`; inline content is laid out by our own inline path,
+        // which places lines at the content box top. Shift it the way WebKit's
+        // table cells do, as extra used padding before the content, so paint,
+        // hit testing and selection all read the same origin.
+        let shift = match cell.style.align_content {
+            Some(align) if self.doc.nodes[dom_id].flags.is_inline_root() => {
+                let free = layout.size.height
+                    - layout.border.top
+                    - layout.border.bottom
+                    - layout.content_size.height;
+                if free > 0.0 && align.keyword == taffy::AlignContent::CENTER.keyword {
+                    free / 2.0
+                } else if free > 0.0 && align.keyword == taffy::AlignContent::END.keyword {
+                    free
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+        if shift > 0.0 {
+            let mut shifted = *layout;
+            shifted.padding.top += shift;
+            // Atomic inline boxes on the lines (inline-block, images) were
+            // placed by the inline pass against the unshifted content box.
+            let boxes: Vec<NodeId> = self.doc.nodes[dom_id]
+                .element_data()
+                .and_then(|element| element.inline_layout_data.as_ref())
+                .map(|text| {
+                    text.layout
+                        .inline_boxes()
+                        .iter()
+                        .map(|ibox| NodeId::from_u64(ibox.id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for child in boxes {
+                if let Some(child) = self.doc.nodes.get_mut(child) {
+                    child.unrounded_layout_mut().location.y += shift;
+                }
+            }
+            return self.doc.set_unrounded_layout(node_id, &shifted);
+        }
         self.doc.set_unrounded_layout(node_id, layout)
     }
 

@@ -764,7 +764,13 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
 
         // Alignment
         #[cfg(any(feature = "flexbox", feature = "block", feature = "grid"))]
-        align_content: self::content_alignment(pos.align_content, display),
+        align_content: self::content_alignment(pos.align_content, display).or_else(|| {
+            #[cfg(feature = "block")]
+            if display.inside() == stylo::DisplayInside::TableCell {
+                return self::table_cell_alignment(style);
+            }
+            None
+        }),
         #[cfg(any(feature = "flexbox", feature = "grid"))]
         justify_content: self::justify_content(
             pos.justify_content,
@@ -834,4 +840,27 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
             end: self::grid_line(&pos.grid_column_end),
         },
     }
+}
+
+/// A table cell's `vertical-align` places its content inside the cell box.
+/// Cells are laid out as block containers, so `middle` and `bottom` become the
+/// block's `align-content`, which positions the whole in-flow content the same
+/// way. `baseline` and `top` keep content at the start, as before.
+/// (<https://www.w3.org/TR/CSS2/tables.html#height-layout>)
+#[cfg(feature = "block")]
+fn table_cell_alignment(style: &stylo::ComputedValues) -> Option<taffy::AlignContent> {
+    use style::values::computed::AlignmentBaseline;
+    use style::values::generics::box_::{BaselineShiftKeyword, GenericBaselineShift};
+    let box_style = style.get_box();
+    let mut align = match box_style.clone_baseline_shift() {
+        GenericBaselineShift::Keyword(BaselineShiftKeyword::Center) => taffy::AlignContent::CENTER,
+        GenericBaselineShift::Keyword(BaselineShiftKeyword::Bottom) => taffy::AlignContent::END,
+        GenericBaselineShift::Keyword(BaselineShiftKeyword::Top) => return None,
+        _ => match box_style.clone_alignment_baseline() {
+            AlignmentBaseline::Middle => taffy::AlignContent::CENTER,
+            _ => return None,
+        },
+    };
+    align.safety = taffy::AlignmentSafety::Safe;
+    Some(align)
 }
