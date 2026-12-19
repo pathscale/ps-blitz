@@ -2,6 +2,7 @@ use crate::HtmlParserProvider;
 use blitz_traits::{
     navigation::NavigationProvider,
     net::{AbortSignal, NetProvider},
+    node_id::NodeId,
     shell::{ShellProvider, Viewport},
 };
 use parley::FontContext;
@@ -72,6 +73,10 @@ pub struct DocumentConfig {
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub subdocument_depth: usize,
+    /// For an `<iframe>` sub-document, the `<iframe>` node in the parent document.
+    /// The embedder keys the frame's browsing context on it, so a parent script
+    /// and the frame's own scripts agree on which window is which.
+    pub iframe_owner: Option<NodeId>,
     /// Maps a CSS family name to a family the embedder registered in `font_ctx`, tried
     /// after the author name. Process-wide: the first document that sets it wins. See
     /// [`font_fallback`](crate::font_fallback).
