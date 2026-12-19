@@ -806,6 +806,12 @@ iframe {
     border: 2px inset;
 }
 
+/* HTML rendering: a frameborder of 0 or no removes the border. */
+iframe[frameborder="0" i],
+iframe[frameborder="no" i] {
+    border: none;
+}
+
 spacer {
     position: static ! important;
     float: none ! important;
