@@ -3101,6 +3101,10 @@ impl BaseDocument {
         self.pending_images.len()
     }
 
+    pub fn has_pending_image_load_outcomes(&self) -> bool {
+        !self.image_load_outcomes.is_empty()
+    }
+
     /// Take decoded image outcomes since the previous call.
     pub fn take_image_load_outcomes(&mut self) -> Vec<(NodeId, u64, bool)> {
         std::mem::take(&mut self.image_load_outcomes)

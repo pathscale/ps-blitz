@@ -435,6 +435,14 @@ fn construct_entry_list(doc: &BaseDocument, form_id: NodeId, submitter_id: NodeI
             create_entry(name, text.editor.text().to_string().as_str().into());
         } else if let Some(value) = element.attr(local_name!("value")) {
             create_entry(name, value.into());
+        } else if element.name.local == local_name!("textarea") {
+            let text = doc
+                .get_node(control_id)
+                .map(|n| n.text_content())
+                .unwrap_or_default();
+            create_entry(name, text.as_str().into());
+        } else {
+            create_entry(name, "".into());
         }
     }
     entry_list

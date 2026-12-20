@@ -19,13 +19,13 @@ use crate::{BaseDocument, events::pointer::handle_wheel};
 
 fn adjust_coords_for_subdocument(
     coords: &mut PointerCoords,
-    offset: Point<f32>,
-    viewport_scroll: Point<f64>,
+    content_offset: Point<f32>,
+    child_viewport_scroll: Point<f64>,
 ) {
-    coords.page_x -= offset.x - viewport_scroll.x as f32;
-    coords.page_y -= offset.y - viewport_scroll.y as f32;
-    coords.client_x -= offset.x;
-    coords.client_y -= offset.y;
+    coords.client_x = coords.page_x - content_offset.x;
+    coords.client_y = coords.page_y - content_offset.y;
+    coords.page_x = coords.client_x + child_viewport_scroll.x as f32;
+    coords.page_y = coords.client_y + child_viewport_scroll.y as f32;
 }
 
 fn map_dom_event_to_ui_event(
@@ -89,7 +89,10 @@ fn map_dom_event_to_ui_event(
         DomEventData::ContextMenu(_) => None,
         DomEventData::DoubleClick(_) => None,
         DomEventData::Input(_) | DomEventData::Change(_) => None,
-        DomEventData::Wheel(data) => Some(UiEvent::Wheel(data)),
+        DomEventData::Wheel(mut data) => {
+            adjust_coords_for_subdocument(&mut data.coords, node_offset, viewport_scroll);
+            Some(UiEvent::Wheel(data))
+        }
         DomEventData::Scroll(_) => None,
         DomEventData::Focus(_) => None,
         DomEventData::Blur(_) => None,
@@ -108,6 +111,11 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
         return;
     };
     let pos = node.absolute_position(0.0, 0.0);
+    let layout = *node.final_layout();
+    let content_pos = Point {
+        x: pos.x + layout.border.left + layout.padding.left,
+        y: pos.y + layout.border.top + layout.padding.top,
+    };
 
     // Whether this event can move the caret/selection (or change the text) of a text input,
     // in which case we need to update the input's scroll offset afterwards.
@@ -130,7 +138,7 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
             &event.data,
             DomEventData::PointerDown(_) | DomEventData::PointerUp(_)
         );
-        let ui_event = map_dom_event_to_ui_event(event, pos, viewport_scroll);
+        let ui_event = map_dom_event_to_ui_event(event, content_pos, viewport_scroll);
 
         if let Some(ui_event) = ui_event {
             sub_doc.handle_ui_event(ui_event);
@@ -160,7 +168,7 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
             DomEventData::PointerDown(_) | DomEventData::PointerUp(_)
         );
         let viewport_scroll = Point { x: 0.0, y: 0.0 };
-        let ui_event = map_dom_event_to_ui_event(event, pos, viewport_scroll);
+        let ui_event = map_dom_event_to_ui_event(event, content_pos, viewport_scroll);
 
         if let Some(ui_event) = ui_event {
             widget_data.widget.handle_event(&ui_event);

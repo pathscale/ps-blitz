@@ -110,12 +110,15 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         let is_mouse = event.is_mouse();
 
         if let Some(target) = prev_hover_node_id {
-            self.handle_dom_event(DomEvent::new(
-                target,
-                DomEventData::PointerOut(event.clone()),
-            ));
+            self.handle_dom_event(
+                DomEvent::new(target, DomEventData::PointerOut(event.clone()))
+                    .with_related_target(hover_node_id),
+            );
             if is_mouse {
-                self.handle_dom_event(DomEvent::new(target, DomEventData::MouseOut(event.clone())));
+                self.handle_dom_event(
+                    DomEvent::new(target, DomEventData::MouseOut(event.clone()))
+                        .with_related_target(hover_node_id),
+                );
             }
 
             // Send an mouseleave event to all old elements on the chain
@@ -124,30 +127,30 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 .unwrap_or(&[])
                 .iter()
             {
-                self.handle_dom_event(DomEvent::new(
-                    *node_id,
-                    DomEventData::PointerLeave(event.clone()),
-                ));
+                self.handle_dom_event(
+                    DomEvent::new(*node_id, DomEventData::PointerLeave(event.clone()))
+                        .with_related_target(hover_node_id),
+                );
                 if is_mouse {
-                    self.handle_dom_event(DomEvent::new(
-                        *node_id,
-                        DomEventData::MouseLeave(event.clone()),
-                    ));
+                    self.handle_dom_event(
+                        DomEvent::new(*node_id, DomEventData::MouseLeave(event.clone()))
+                            .with_related_target(hover_node_id),
+                    );
                 }
             }
         }
 
         if let Some(target) = hover_node_id {
-            self.handle_dom_event(DomEvent::new(
-                target,
-                DomEventData::PointerOver(event.clone()),
-            ));
+            self.handle_dom_event(
+                DomEvent::new(target, DomEventData::PointerOver(event.clone()))
+                    .with_related_target(prev_hover_node_id),
+            );
 
             if is_mouse {
-                self.handle_dom_event(DomEvent::new(
-                    target,
-                    DomEventData::MouseOver(event.clone()),
-                ));
+                self.handle_dom_event(
+                    DomEvent::new(target, DomEventData::MouseOver(event.clone()))
+                        .with_related_target(prev_hover_node_id),
+                );
             }
 
             // Send an mouseenter event to all new elements on the chain
@@ -156,16 +159,16 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 .unwrap_or(&[])
                 .iter()
             {
-                self.handle_dom_event(DomEvent::new(
-                    *node_id,
-                    DomEventData::PointerEnter(event.clone()),
-                ));
+                self.handle_dom_event(
+                    DomEvent::new(*node_id, DomEventData::PointerEnter(event.clone()))
+                        .with_related_target(prev_hover_node_id),
+                );
 
                 if is_mouse {
-                    self.handle_dom_event(DomEvent::new(
-                        *node_id,
-                        DomEventData::MouseEnter(event.clone()),
-                    ));
+                    self.handle_dom_event(
+                        DomEvent::new(*node_id, DomEventData::MouseEnter(event.clone()))
+                            .with_related_target(prev_hover_node_id),
+                    );
                 }
             }
         }
@@ -195,6 +198,8 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         let focussed_node_id = doc.focus_node_id;
         drop(doc);
 
+        let mut click_detail = 0;
+
         // Update document input state (hover, focus, active, etc)
         match &event {
             UiEvent::PointerMove(event) => {
@@ -207,6 +212,11 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                     .and_then(|node_id| self.handle_pointer_move_to_node(event, node_id))
                     .or_else(|| self.handle_pointer_move(event));
                 let mut doc = self.doc.inner_mut();
+                click_detail = crate::events::pointer::record_pointer_down(
+                    &mut doc,
+                    event.page_x(),
+                    event.page_y(),
+                );
                 doc.active_node();
                 doc.set_mousedown_node_id(hover_node_id);
             }
@@ -215,6 +225,9 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                     .and_then(|node_id| self.handle_pointer_move_to_node(event, node_id))
                     .or_else(|| self.handle_pointer_move(event));
                 let mut doc = self.doc.inner_mut();
+                if doc.mousedown_node_id.is_some() {
+                    click_detail = i32::from(doc.click_count.max(1));
+                }
                 doc.unactive_node();
 
                 if event.is_primary && matches!(event.id, BlitzPointerId::Finger(_)) {
@@ -259,6 +272,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 self.handle_pointer_event(
                     target,
                     data,
+                    0,
                     DomEventData::PointerMove,
                     Some(DomEventData::MouseMove),
                     DomEventData::TouchMove,
@@ -268,6 +282,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 self.handle_pointer_event(
                     target,
                     data,
+                    click_detail,
                     DomEventData::PointerUp,
                     Some(DomEventData::MouseUp),
                     DomEventData::TouchEnd,
@@ -277,6 +292,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 self.handle_pointer_event(
                     target,
                     data,
+                    click_detail,
                     DomEventData::PointerDown,
                     Some(DomEventData::MouseDown),
                     DomEventData::TouchStart,
@@ -288,6 +304,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 self.handle_pointer_event(
                     target,
                     data,
+                    0,
                     DomEventData::PointerCancel,
                     None::<fn(BlitzPointerEvent) -> DomEventData>,
                     DomEventData::TouchCancel,
@@ -355,11 +372,12 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         &mut self,
         target: NodeId,
         data: BlitzPointerEvent,
+        detail: i32,
         make_ptr_data: impl FnOnce(BlitzPointerEvent) -> DomEventData,
         make_mouse_data: Option<impl FnOnce(BlitzPointerEvent) -> DomEventData>,
         make_touch_data: impl FnOnce(BlitzPointerEvent) -> DomEventData,
     ) {
-        let mut ptr_event = DomEvent::new(target, make_ptr_data(data.clone()));
+        let mut ptr_event = DomEvent::new(target, make_ptr_data(data.clone())).with_detail(detail);
         let mut event_state = EventState::default();
         event_state = self.run_handler_event(&mut ptr_event, event_state);
 
@@ -373,7 +391,8 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
         if !event_state.is_cancelled() {
             if data.is_mouse() {
                 if let Some(make_mouse_data) = make_mouse_data {
-                    let mut mouse_event = DomEvent::new(target, make_mouse_data(data));
+                    let mut mouse_event =
+                        DomEvent::new(target, make_mouse_data(data)).with_detail(detail);
                     event_state = self.run_handler_event(&mut mouse_event, event_state);
                 }
             } else if data.is_finger() || data.is_pen() {

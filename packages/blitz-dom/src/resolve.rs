@@ -364,7 +364,9 @@ impl BaseDocument {
         let mut subdoc_animation_pacing = crate::document::AnimationPacing::Idle;
         for &node_id in &self.sub_document_nodes {
             let node = &mut self.nodes[node_id];
-            let size = node.final_layout().size;
+            let layout = *node.final_layout();
+            let content_width = layout.content_box_width().max(0.0);
+            let content_height = layout.content_box_height().max(0.0);
             if let Some(mut sub_doc) = node.subdoc_mut().map(|doc| doc.inner_mut()) {
                 // Set viewport
                 // viewport_mut handles change detection. So we just unconditionally set the values;
@@ -375,8 +377,8 @@ impl BaseDocument {
 
                 let viewport_scale = self.viewport.scale();
                 sub_viewport.window_size = (
-                    (size.width * viewport_scale) as u32,
-                    (size.height * viewport_scale) as u32,
+                    (content_width * viewport_scale) as u32,
+                    (content_height * viewport_scale) as u32,
                 );
                 drop(sub_viewport);
 

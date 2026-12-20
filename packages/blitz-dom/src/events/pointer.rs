@@ -163,6 +163,7 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
     let y = event.page_y();
     let buttons = event.buttons;
 
+    let prev_hover_node_id = doc.hover_node_id;
     let mut changed = doc.set_hover_to(x, y);
 
     // Check if we've moved enough to be considered a selection drag (2px threshold)
@@ -243,11 +244,13 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
         return changed;
     };
 
-    if changed {
-        dispatch_event(DomEvent::new(
-            hit.node_id,
-            DomEventData::MouseEnter(event.clone()),
-        ));
+    if changed
+        && let Some(hover_id) = doc.hover_node_id
+    {
+        dispatch_event(
+            DomEvent::new(hover_id, DomEventData::MouseEnter(event.clone()))
+                .with_related_target(prev_hover_node_id),
+        );
     }
 
     // `target` is the event's canonicalized target (never a layout-generated
@@ -322,18 +325,10 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
     changed
 }
 
-pub(crate) fn handle_pointerdown(
-    doc: &mut BaseDocument,
-    _target: NodeId,
-    x: f32,
-    y: f32,
-    button: MouseEventButton,
-    mods: Modifiers,
-    dispatch_event: &mut dyn FnMut(DomEvent),
-) {
-    // Compute click count using the previous mousedown position (before updating)
-    // This handles both double-click detection and text input word/line selection
-    // TODO: For text inputs, only increment click count if click maps to the same/similar caret position
+pub(crate) fn record_pointer_down(doc: &mut BaseDocument, x: f32, y: f32) -> i32 {
+    // Compute click count using the previous mousedown position (before updating).
+    // Called before pointerdown/mousedown dispatch so `event.detail` carries the
+    // active click count even when a mousedown handler calls `preventDefault()`.
     doc.click_count = if doc
         .last_mousedown_time
         .map(|t| t.elapsed() < Duration::from_millis(500))
@@ -346,15 +341,58 @@ pub(crate) fn handle_pointerdown(
         1
     };
 
-    // Update mousedown tracking for next click and selection drag detection
     doc.last_mousedown_time = Some(Instant::now());
     doc.mousedown_position = taffy::Point { x, y };
     doc.drag_mode = DragMode::None;
     doc.scroll_animation = ScrollAnimationState::None;
+    i32::from(doc.click_count)
+}
+
+pub(crate) fn focusable_click_ancestor(doc: &BaseDocument, target: NodeId) -> Option<NodeId> {
+    let mut current = Some(target);
+    while let Some(node_id) = current {
+        let node = doc.get_node(node_id)?;
+        if let Some(el) = node.data.downcast_element() {
+            if el.attr(local_name!("disabled")).is_some() {
+                return None;
+            }
+            if el.is_focussable || el.attr_parsed::<i32>(local_name!("tabindex")).is_some() {
+                return doc.nearest_non_anonymous_ancestor(node_id);
+            }
+        }
+        current = node.parent;
+    }
+    None
+}
+
+pub(crate) fn handle_pointerdown(
+    doc: &mut BaseDocument,
+    target: NodeId,
+    x: f32,
+    y: f32,
+    button: MouseEventButton,
+    mods: Modifiers,
+    dispatch_event: &mut dyn FnMut(DomEvent),
+) {
+    if doc.click_count == 0 {
+        record_pointer_down(doc, x, y);
+    }
 
     let Some(hit) = doc.hit(x, y) else {
-        // Clear text selection when clicking outside any element
+        // Clear text selection when clicking outside any element; preserve semantic
+        // target focus when driving flat/unshaped nodes via `handle_ui_event_to_node`.
         doc.clear_text_selection();
+        if let Some(focus_id) = focusable_click_ancestor(doc, target) {
+            generate_focus_events(
+                doc,
+                &mut |doc| {
+                    doc.set_focus_to(focus_id);
+                },
+                dispatch_event,
+            );
+        } else {
+            generate_focus_events(doc, &mut |doc| doc.clear_focus(), dispatch_event);
+        }
         return;
     };
 
@@ -438,7 +476,9 @@ pub(crate) fn handle_pointerdown(
     };
 
     match click_target {
-        ClickTarget::Disabled => (),
+        ClickTarget::Disabled => {
+            generate_focus_events(doc, &mut |doc| doc.clear_focus(), dispatch_event);
+        }
         ClickTarget::SelectableText => {
             // Handle text selection for non-input elements.
             //
@@ -469,6 +509,17 @@ pub(crate) fn handle_pointerdown(
                         doc.clear_text_selection();
                     }
                 }
+            }
+            if let Some(focus_id) = focusable_click_ancestor(doc, actual_target) {
+                generate_focus_events(
+                    doc,
+                    &mut |doc| {
+                        doc.set_focus_to(focus_id);
+                    },
+                    dispatch_event,
+                );
+            } else {
+                generate_focus_events(doc, &mut |doc| doc.clear_focus(), dispatch_event);
             }
         }
         ClickTarget::TextInput {
@@ -582,10 +633,10 @@ pub(crate) fn handle_pointerup<F: FnMut(DomEvent)>(
         && event.button == MouseEventButton::Main
         && let Some(click_target) = click_target
     {
-        dispatch_event(DomEvent::new(
-            click_target,
-            DomEventData::Click(event.clone()),
-        ));
+        dispatch_event(
+            DomEvent::new(click_target, DomEventData::Click(event.clone()))
+                .with_detail(i32::from(doc.click_count.max(1))),
+        );
     }
 
     // Dispatch a context menu event
@@ -771,7 +822,9 @@ pub(crate) fn handle_click(
                             .is_some_and(|el| el.attr(local_name!("disabled")).is_some());
                         if !disabled {
                             let syn_event = target_node.synthetic_click_event(event.mods);
-                            dispatch_event(DomEvent::new(target_node_id, syn_event));
+                            dispatch_event(
+                                DomEvent::new(target_node_id, syn_event).with_detail(1),
+                            );
                         }
                         break 'matched true;
                     }
@@ -870,18 +923,15 @@ pub(crate) fn handle_click(
         false
     };
 
-    // If nothing is matched then clear focus
-    if !matched {
-        generate_focus_events(doc, &mut |doc| doc.clear_focus(), dispatch_event);
-    }
+    let _ = matched;
 
     // Dispatch double-click event if this is the second click in quick succession
-    // (click_count was already computed in handle_mousedown)
+    // (click_count was already computed in record_pointer_down)
     if doc.click_count == 2 {
-        dispatch_event(DomEvent::new(
-            target,
-            DomEventData::DoubleClick(double_click_event),
-        ));
+        dispatch_event(
+            DomEvent::new(target, DomEventData::DoubleClick(double_click_event))
+                .with_detail(i32::from(doc.click_count)),
+        );
     }
 }
 

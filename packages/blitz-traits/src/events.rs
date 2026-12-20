@@ -87,6 +87,8 @@ pub struct DomEvent {
     pub bubbles: bool,
     /// which is true if the event can be canceled.
     pub cancelable: bool,
+    pub related_target: Option<NodeId>,
+    pub detail: i32,
 
     pub data: DomEventData,
     pub request_redraw: bool,
@@ -98,9 +100,21 @@ impl DomEvent {
             target,
             bubbles: data.bubbles(),
             cancelable: data.cancelable(),
+            related_target: None,
+            detail: 0,
             data,
             request_redraw: false,
         }
+    }
+
+    pub fn with_related_target(mut self, related_target: Option<NodeId>) -> Self {
+        self.related_target = related_target;
+        self
+    }
+
+    pub fn with_detail(mut self, detail: i32) -> Self {
+        self.detail = detail;
+        self
     }
 
     /// Returns the name of the event ("click", "mouseover", "keypress", etc)
