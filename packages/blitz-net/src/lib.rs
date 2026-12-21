@@ -37,9 +37,11 @@ mod provider_api;
 pub use core::CookieJar;
 #[cfg(all(feature = "cache", not(target_arch = "wasm32")))]
 pub use core::PrivateCache;
-pub use core::{DEFAULT_USER_AGENT, TlsPolicyError};
 #[cfg(not(target_arch = "wasm32"))]
-pub use core::{HostStats, connection_stats};
+pub use core::{
+    ConnectOverride, HostStats, connection_stats, parse_connect_overrides, set_connect_overrides,
+};
+pub use core::{DEFAULT_USER_AGENT, TlsPolicyError};
 pub use provider_api::{Provider, ProviderError};
 
 // Keep enriched implementation errors private so an exhaustive 0.6 match
@@ -75,7 +77,10 @@ mod core {
 
     /// Per-host connection counters, for logs and inspection.
     #[cfg(not(target_arch = "wasm32"))]
-    pub use h1::{HostStats, connection_stats};
+    pub use h1::{
+        ConnectOverride, HostStats, connection_stats, parse_connect_overrides,
+        set_connect_overrides,
+    };
 
     /// The `User-Agent` sent when a caller does not choose one.
     ///

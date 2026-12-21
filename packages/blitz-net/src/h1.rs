@@ -19,7 +19,9 @@ mod pool;
 #[path = "tls.rs"]
 mod tls;
 
-pub use tls::{HostStats, connection_stats};
+pub use tls::{
+    ConnectOverride, HostStats, connection_stats, parse_connect_overrides, set_connect_overrides,
+};
 
 pub(super) fn prepare_native_tls() -> Result<(), String> {
     tls::default_config()

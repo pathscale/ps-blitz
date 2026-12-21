@@ -187,7 +187,8 @@ const DNS_STALE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 type DnsAnswer = (std::time::Instant, Vec<nagoya::reactor::socket::Addr>);
 
-fn dns_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(std::sync::Arc<str>, u16), DnsAnswer>> {
+fn dns_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<(std::sync::Arc<str>, u16), DnsAnswer>> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<(std::sync::Arc<str>, u16), DnsAnswer>>,
     > = std::sync::OnceLock::new();
@@ -203,10 +204,93 @@ fn cached_answer(
     (at.elapsed() <= max_age).then(|| addresses.clone())
 }
 
+/// One `host:port` the embedder sends to a loopback socket instead of the
+/// address DNS gives, like curl's `--connect-to`. The request keeps its URL,
+/// `Host`, TLS server name, origin and cookies; only the dialled socket changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectOverride {
+    pub host: String,
+    pub port: u16,
+    pub to: std::net::SocketAddr,
+}
+
+static CONNECT_OVERRIDES: OnceLock<Vec<ConnectOverride>> = OnceLock::new();
+
+/// Installs the process's connect overrides, once, before the first fetch.
+/// Only loopback targets are accepted: this exists so a local fixture server
+/// can answer for a real host name, never to steer traffic off the machine.
+pub fn set_connect_overrides(overrides: Vec<ConnectOverride>) -> Result<(), String> {
+    if let Some(bad) = overrides.iter().find(|entry| !entry.to.ip().is_loopback()) {
+        return Err(format!(
+            "connect override for {}:{} targets {}, which is not loopback",
+            bad.host, bad.port, bad.to
+        ));
+    }
+    let normalised = overrides
+        .into_iter()
+        .map(|entry| ConnectOverride {
+            host: entry.host.to_ascii_lowercase(),
+            ..entry
+        })
+        .collect();
+    CONNECT_OVERRIDES
+        .set(normalised)
+        .map_err(|_| "connect overrides are already set".to_owned())
+}
+
+/// Parses `host:port:ip:port` entries separated by commas (curl's
+/// `--connect-to` form; an IPv6 target is written in brackets).
+pub fn parse_connect_overrides(spec: &str) -> Result<Vec<ConnectOverride>, String> {
+    spec.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let mut parts = entry.splitn(3, ':');
+            let (Some(host), Some(port), Some(target)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(format!(
+                    "connect override `{entry}` is not host:port:ip:port"
+                ));
+            };
+            let port = port
+                .parse()
+                .map_err(|_| format!("connect override `{entry}` has an invalid port"))?;
+            let to = target
+                .parse()
+                .map_err(|_| format!("connect override `{entry}` has an invalid target"))?;
+            Ok(ConnectOverride {
+                host: host.to_owned(),
+                port,
+                to,
+            })
+        })
+        .collect()
+}
+
+fn connect_override(origin: &Origin) -> Option<nagoya::reactor::socket::Addr> {
+    let entry = CONNECT_OVERRIDES
+        .get()?
+        .iter()
+        .find(|entry| entry.port == origin.port && entry.host.eq_ignore_ascii_case(&origin.host))?;
+    Some(match entry.to {
+        std::net::SocketAddr::V4(address) => {
+            nagoya::reactor::socket::Addr::V4(address.ip().octets(), address.port())
+        }
+        std::net::SocketAddr::V6(address) => {
+            nagoya::reactor::socket::Addr::V6(address.ip().octets(), address.port())
+        }
+    })
+}
+
 pub(super) async fn resolve_addresses(
     origin: &Origin,
     initiator: &blitz_traits::net::Initiator,
 ) -> Result<Vec<nagoya::reactor::socket::Addr>, Error> {
+    // An embedder-installed override answers before DNS and skips the
+    // private-address check: the embedder chose this loopback target on purpose.
+    if let Some(address) = connect_override(origin) {
+        return Ok(vec![address]);
+    }
     let key = (origin.host.clone(), origin.port);
     if let Some(addresses) = cached_answer(&key, DNS_FRESH) {
         validate_resolved_addresses(&addresses, initiator)?;
@@ -256,9 +340,9 @@ pub(super) async fn resolve_addresses(
             Ok(addresses)
                 if attempt == 1
                     && !addresses.is_empty()
-                    && !addresses
-                        .iter()
-                        .any(|address| matches!(address, nagoya::reactor::socket::Addr::V4(..))) => {}
+                    && !addresses.iter().any(|address| {
+                        matches!(address, nagoya::reactor::socket::Addr::V4(..))
+                    }) => {}
             Ok(addresses) if !addresses.is_empty() => break addresses,
             Ok(_) | Err(Error::Dns(_)) if attempt < DNS_ATTEMPTS => {
                 // Concurrent lookups of one host can fail together; space the retries.
@@ -315,14 +399,19 @@ async fn connect(
         "net {}: new connection #{} (tls {})",
         origin.host, stats.connections, origin.tls
     ));
-    nagoya::net::connect_any(addresses, handle).await.map_err(|error| {
-        // No address took the connection, so the answer itself may be the fault
-        // (half of it lost, or stale). Drop it so the next fetch asks again.
-        if let Ok(mut cache) = dns_cache().lock() {
-            cache.remove(&(origin.host.clone(), origin.port));
-        }
-        Error::Io(format!("connect ({} address(es)): {error}", addresses.len()))
-    })
+    nagoya::net::connect_any(addresses, handle)
+        .await
+        .map_err(|error| {
+            // No address took the connection, so the answer itself may be the fault
+            // (half of it lost, or stale). Drop it so the next fetch asks again.
+            if let Ok(mut cache) = dns_cache().lock() {
+                cache.remove(&(origin.host.clone(), origin.port));
+            }
+            Error::Io(format!(
+                "connect ({} address(es)): {error}",
+                addresses.len()
+            ))
+        })
 }
 
 /// One TLS connection attempt, retaining the reason for any policy refusal.
