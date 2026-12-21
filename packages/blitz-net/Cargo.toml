@@ -7,7 +7,7 @@
 name = "ps-blitz-net"
 description = "Blitz networking"
 documentation = "https://docs.rs/ps-blitz-net"
-version = "0.7.2"
+version = "0.7.3"
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
