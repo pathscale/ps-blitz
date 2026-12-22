@@ -76,6 +76,18 @@ impl<B: RuntimeBridge> Guest<B> {
         )
     }
 
+    /// Poll an embedder-driven guest that is not owned by a BoundScriptDocument:
+    /// runs the runtime bridge poll, microtasks and queued host jobs.
+    pub fn poll_detached(
+        &mut self,
+        document: &mut BaseDocument,
+        waker: Option<&Waker>,
+        run_timers: bool,
+    ) -> Result<bool> {
+        let context = waker.map(std::task::Context::from_waker);
+        self.bridge_poll(document, context.as_ref(), run_timers)
+    }
+
     fn bridge_poll(
         &mut self,
         document: &mut BaseDocument,
@@ -110,7 +122,7 @@ impl<B: RuntimeBridge> Guest<B> {
         let jobs =
             self.bridge
                 .poll(document, context.map(|current| current.waker()), run_timers)?;
-        let did_work = !jobs.is_empty() || !self.jobs.is_empty();
+        let did_work = !jobs.is_empty() || !self.jobs.is_empty() || !self.microtasks.is_empty();
         self.jobs.extend(jobs);
         let drained = self.drain_jobs(document, POLL_JOB_LIMIT)?;
         self.web_poll(document)?;
@@ -326,6 +338,7 @@ impl<B: RuntimeBridge + NativeStorageBridge> TypedNativeGuest for Guest<B> {
             self.disposed = true;
             self.bridge.teardown();
             self.jobs.clear();
+            self.microtasks.clear();
             self.callbacks.clear();
             self.nodes.clear();
             self.ipc_handler = None;
@@ -414,11 +427,11 @@ impl<B: RuntimeBridge + NativeStorageBridge> NativeDocumentRuntime for Guest<B> 
     }
 
     fn has_pending_jobs(&self) -> bool {
-        !self.jobs.is_empty() || self.bridge.has_pending_jobs()
+        !self.jobs.is_empty() || !self.microtasks.is_empty() || self.bridge.has_pending_jobs()
     }
 
     fn pending_task_count(&self) -> u64 {
-        self.jobs.len() as u64 + self.bridge.pending_task_count()
+        self.jobs.len() as u64 + self.microtasks.len() as u64 + self.bridge.pending_task_count()
     }
 
     fn diagnostic_batch(

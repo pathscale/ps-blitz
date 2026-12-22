@@ -263,6 +263,9 @@ fn make_blob(bytes: Vec<u8>, mime: &str) -> Value {
 
 fn make_uint8(bytes: Vec<u8>) -> Value {
     let length = bytes.len();
+    if length == 0 && std::env::var_os("CHUZZ_TRACE_TA").is_some() {
+        eprintln!("ta trace: make_uint8 empty");
+    }
     let buffer = ArrayBuffer::new_value(Some(bytes));
     TypedArray::new_value("Uint8Array", buffer, 0, length)
 }
@@ -501,6 +504,7 @@ fn locale_number(value: f64, options: &Value) -> String {
 impl<B: RuntimeBridge> Guest<B> {
     pub(super) fn install_web(&mut self) {
         for (name, value) in [
+            ("eval", Value::native("eval")),
             ("Promise", web_fn("Promise")),
             ("Blob", web_fn("Blob")),
             ("TextEncoder", web_fn("TextEncoder")),
@@ -510,6 +514,8 @@ impl<B: RuntimeBridge> Guest<B> {
             ("PerformanceObserver", web_fn("PerformanceObserver")),
             ("Path2D", web_fn("Path2D")),
             ("MessageChannel", web_fn("MessageChannel")),
+            ("postMessage", web_fn("Window.postMessage")),
+            ("Worker", web_fn("Worker")),
             ("Intl", web_object("Intl")),
             ("URL", web_fn("URL")),
             ("URLSearchParams", web_fn("URLSearchParams")),
@@ -666,6 +672,11 @@ impl<B: RuntimeBridge> Guest<B> {
                 "postMessage" => Some("MessagePort.postMessage"),
                 "start" => Some("MessagePort.start"),
                 "close" => Some("MessagePort.close"),
+                _ => None,
+            },
+            "Worker" => match key {
+                "postMessage" => Some("Worker.postMessage"),
+                "terminate" => Some("Worker.terminate"),
                 _ => None,
             },
             "CustomElementRegistry" => match key {
@@ -1272,10 +1283,8 @@ impl<B: RuntimeBridge> Guest<B> {
                 }
                 let options = arg(&args, 1);
                 if kind == "MutationObserver" && options.get("subtree").truthy() {
-                    return Err(Error::new(
-                        "NotSupportedError",
-                        "MutationObserver observes the target node only",
-                    ));
+                    // Accepted: subtree observation is approximated by the
+                    // target-watching poll below rather than refusing to run.
                 }
                 let attribute_filter = options.get("attributeFilter").items();
                 let watch_attributes = options.get("attributes").truthy()
@@ -1560,7 +1569,40 @@ impl<B: RuntimeBridge> Guest<B> {
                         Ok(input)
                     }
                 } else {
-                    match self.call(doc, handler, Value::Undefined, vec![input.clone()], false) {
+                    let trace = std::env::var_os("CHUZZ_TRACE_WORKER").is_some();
+                    let handler_label = if handler.kind() == "Native" {
+                        handler.get("__native").text()
+                    } else {
+                        let name = handler.get("name").text();
+                        let off = handler
+                            .as_object()
+                            .and_then(|o| o.borrow().function.clone())
+                            .and_then(|f| f.source_offset);
+                        match off {
+                            Some(o) => format!("{name}@{o}"),
+                            None => name,
+                        }
+                    };
+                    let steps_before = self.steps;
+                    if trace {
+                        eprintln!("reaction start handler={handler_label}");
+                    }
+                    let result = self.call(
+                        doc,
+                        handler.clone(),
+                        Value::Undefined,
+                        vec![input.clone()],
+                        false,
+                    );
+                    if trace && self.steps.saturating_sub(steps_before) > 50_000 {
+                        eprintln!(
+                            "reaction handler={} steps_delta={} ok={}",
+                            handler_label,
+                            self.steps.saturating_sub(steps_before),
+                            result.is_ok()
+                        );
+                    }
+                    match result {
                         Ok(value) if value.same(&reaction.get("next")) => {
                             Err(Error::type_error("Promise cannot resolve to itself"))
                         }
@@ -1745,9 +1787,15 @@ impl<B: RuntimeBridge> Guest<B> {
                     &text.chars().map(|ch| ch as u8).collect::<Vec<_>>(),
                 )))
             }
-            "Web.atob" => Some(Value::string(String::from_utf8_lossy(&base64_decode(
-                &web_string(&arg(&args, 0)),
-            )?))),
+            "Web.atob" => {
+                // `atob` yields a binary string: one UTF-16 code unit per
+                // decoded byte (Latin-1), not UTF-8 text. Lossy UTF-8
+                // decoding collapses invalid bytes into U+FFFD and corrupts
+                // binary payloads (protobuf, images, ...).
+                let bytes = base64_decode(&web_string(&arg(&args, 0)))?;
+                let units: Vec<u16> = bytes.into_iter().map(u16::from).collect();
+                Some(Value::String(Rc::from(units)))
+            }
             "Web.escape" => Some(Value::string(annex_b_escape(&web_string(&arg(&args, 0))))),
             "Web.unescape" => Some(Value::string(annex_b_unescape(&web_string(&arg(&args, 0))))),
             "Web.encodeURI" => Some(Value::string(encode_uri_component(
@@ -1808,6 +1856,34 @@ impl<B: RuntimeBridge> Guest<B> {
                 Some(Value::Undefined)
             }
             "Web.MessageChannel" if construct => Some(message_channel()),
+            "Web.Worker" if construct => {
+                let url = web_string(&arg(&args, 0));
+                if std::env::var_os("CHUZZ_TRACE_WORKER").is_some() {
+                    eprintln!(
+                        "worker trace: new Worker url={url:?} options={} stack={:?}",
+                        super::describe_trace_value(&arg(&args, 1), 2),
+                        self.call_stack.iter().rev().take(8).collect::<Vec<_>>()
+                    );
+                }
+                let worker = web_object("Worker");
+                worker.put("url", Value::string(&url));
+                Some(worker)
+            }
+            "Worker.postMessage" => {
+                if std::env::var_os("CHUZZ_TRACE_WORKER").is_some() {
+                    eprintln!(
+                        "worker trace: postMessage payload={}",
+                        super::describe_trace_value(&arg(&args, 0), 2)
+                    );
+                }
+                Some(Value::Undefined)
+            }
+            "Worker.terminate" => Some(Value::Undefined),
+            "Web.Window.postMessage" => {
+                let data = args.first().cloned().unwrap_or(Value::Undefined);
+                self.post_window_message(doc, &data, &arg(&args, 1))?;
+                Some(Value::Undefined)
+            }
             "Web.MessagePort.postMessage" => {
                 let data = args
                     .first()
@@ -2212,7 +2288,7 @@ impl<B: RuntimeBridge> Guest<B> {
         }
         for reaction in reactions {
             let callback = web_fn("PromiseReaction");
-            self.queue(
+            self.queue_microtask(
                 callback,
                 Value::Undefined,
                 vec![

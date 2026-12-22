@@ -326,6 +326,19 @@ fn json_value(
         Value::Undefined => return Err(Error::type_error("undefined object member")),
         Value::Null => serde_json::Value::Null,
         Value::Bool(v) => serde_json::Value::Bool(*v),
+        Value::Number(v)
+            if v.is_finite()
+                && v.fract() == 0.0
+                && *v >= i64::MIN as f64
+                && *v < i64::MAX as f64 =>
+        {
+            serde_json::Value::Number(serde_json::Number::from(*v as i64))
+        }
+        Value::Number(v)
+            if v.is_finite() && v.fract() == 0.0 && *v >= 0.0 && *v < u64::MAX as f64 =>
+        {
+            serde_json::Value::Number(serde_json::Number::from(*v as u64))
+        }
         Value::Number(v) => serde_json::Number::from_f64(*v)
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         Value::String(v) => serde_json::Value::String(String::from_utf16_lossy(v)),
@@ -434,6 +447,7 @@ impl<B: RuntimeBridge> Guest<B> {
             "Map",
             "Set",
             "ArrayBuffer",
+            "DataView",
             "Uint8Array",
             "Uint8ClampedArray",
             "Uint16Array",
@@ -450,6 +464,7 @@ impl<B: RuntimeBridge> Guest<B> {
             "SyntaxError",
             "JSON",
             "Math",
+            "Date",
             "Reflect",
             "Symbol",
             "Proxy",
@@ -555,6 +570,38 @@ impl<B: RuntimeBridge> Guest<B> {
             math.put(key, Value::Number(n));
         }
         self.global.put("Math", math);
+        let date = self.global.get("Date");
+        let date_proto = Value::object("Date");
+        if let Some(object) = date_proto.as_object() {
+            object.borrow_mut().prototype = Some(self.global.get("Object").get("prototype"));
+        }
+        date.put("prototype", date_proto.clone());
+        date_proto.put("constructor", date);
+        for name in [
+            "Number",
+            "Boolean",
+            "Map",
+            "Set",
+            "ArrayBuffer",
+            "DataView",
+            "Uint8Array",
+            "Uint8ClampedArray",
+            "Uint16Array",
+            "Uint32Array",
+            "Int8Array",
+            "Int16Array",
+            "Int32Array",
+            "Float32Array",
+            "Float64Array",
+        ] {
+            let constructor = self.global.get(name);
+            let prototype = Value::object(name);
+            if let Some(object) = prototype.as_object() {
+                object.borrow_mut().prototype = Some(self.global.get("Object").get("prototype"));
+            }
+            constructor.put("prototype", prototype.clone());
+            prototype.put("constructor", constructor);
+        }
         self.global.put("NaN", Value::Number(f64::NAN));
         self.global.put("Infinity", Value::Number(f64::INFINITY));
         let _ = string_proto;
@@ -605,6 +652,7 @@ impl<B: RuntimeBridge> Guest<B> {
                 ],
                 "Boolean" => &[],
                 "JSON" => &["parse", "stringify"],
+                "Date" => &["now", "parse", "UTC"],
                 "Map" => &["groupBy"],
                 "Set" => &[],
                 "Symbol" => &["for", "keyFor"],
@@ -663,6 +711,7 @@ impl<B: RuntimeBridge> Guest<B> {
                 "toReversed",
                 "toSorted",
                 "toSpliced",
+                "toString",
                 "unshift",
                 "values",
                 "with",
@@ -747,6 +796,25 @@ impl<B: RuntimeBridge> Guest<B> {
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
                 &["toString"]
             }
+            "Date" => super::date::METHODS,
+            "DataView" => &[
+                "getInt8",
+                "getUint8",
+                "getInt16",
+                "getUint16",
+                "getInt32",
+                "getUint32",
+                "getFloat32",
+                "getFloat64",
+                "setInt8",
+                "setUint8",
+                "setInt16",
+                "setUint16",
+                "setInt32",
+                "setUint32",
+                "setFloat32",
+                "setFloat64",
+            ],
             "Object" => &[
                 "toString",
                 "valueOf",
@@ -765,6 +833,7 @@ impl<B: RuntimeBridge> Guest<B> {
                 "BoundFunction" | "Native" => "Function",
                 "String" | "StringPrototype" => "String.prototype",
                 "Number" => "Number.prototype",
+                "Date" => "Date.prototype",
                 "Object" => "Object.prototype",
                 _ => kind.as_str(),
             };
@@ -848,6 +917,14 @@ impl<B: RuntimeBridge> Guest<B> {
         let a0 = arg(0);
         let a1 = arg(1);
         let result = match name {
+            "eval" if !construct => {
+                let source = a0.text();
+                if source.trim().is_empty() {
+                    Some(Value::Undefined)
+                } else {
+                    Some(self.evaluate(doc, &source)?)
+                }
+            }
             "Object" => Some(if matches!(a0, Value::Undefined | Value::Null) {
                 Value::object("Object")
             } else {
@@ -1183,7 +1260,7 @@ impl<B: RuntimeBridge> Guest<B> {
                 if matches!(a0, Value::Undefined) && args.is_empty() {
                     "".into()
                 } else {
-                    string(&a0)
+                    self.coerce_string(doc, &a0)?
                 },
             )),
             "Number" => Some(Value::Number(if args.is_empty() {
@@ -1622,15 +1699,108 @@ impl<B: RuntimeBridge> Guest<B> {
                     .map(|v| Value::array(vec![v.clone(), v]))
                     .collect(),
             )),
+            "DataView" => {
+                let a2 = arg(2);
+                let buffer = a0.clone();
+                let Some(backing) = ArrayBuffer::of(&buffer) else {
+                    return Err(Error::type_error(
+                        "First argument to DataView constructor must be an ArrayBuffer",
+                    ));
+                };
+                let Some(total) = backing.len() else {
+                    return Err(Error::type_error("DataView requires a live ArrayBuffer"));
+                };
+                let offset_f = if args.len() > 1 { number(&a1) } else { 0.0 };
+                let offset_i = if offset_f.is_finite() { offset_f.trunc() as i64 } else { 0 };
+                if offset_i < 0 || (offset_i as usize) > total {
+                    return Err(Error::new(
+                        "RangeError",
+                        "DataView byteOffset is outside the bounds of the ArrayBuffer",
+                    ));
+                }
+                let offset = offset_i as usize;
+                let length = if args.len() > 2 && !matches!(a2, Value::Undefined) {
+                    let len_f = number(&a2);
+                    let len_i = if len_f.is_finite() { len_f.trunc() as i64 } else { 0 };
+                    if len_i < 0 || offset + (len_i as usize) > total {
+                        return Err(Error::new(
+                            "RangeError",
+                            "DataView byteLength is outside the bounds of the ArrayBuffer",
+                        ));
+                    }
+                    len_i as usize
+                } else {
+                    total - offset
+                };
+                Some(
+                    super::buffer::DataView::new_value(buffer, offset, length)
+                        .ok_or_else(|| Error::type_error("invalid DataView buffer"))?,
+                )
+            }
             "ArrayBuffer" => Some(if a0.kind().ends_with("Array") {
                 ArrayBuffer::new_value(Some(binary_bytes(&a0)?))
             } else {
                 let length = integer(&a0).clamp(0, MAX_COLLECTION as i64) as usize;
                 ArrayBuffer::new_value(Some(vec![0; length]))
             }),
+            _ if name.starts_with("DataView.") => {
+                let method = name.trim_start_matches("DataView.");
+                let view = super::buffer::DataView::of(&this)
+                    .ok_or_else(|| Error::type_error("receiver is not a DataView"))?;
+                let offset = integer(&a0);
+                if offset < 0 {
+                    return Err(Error::new(
+                        "RangeError",
+                        "Offset is outside the bounds of the DataView",
+                    ));
+                }
+                let offset = offset as usize;
+                let kind = match method.trim_start_matches("get").trim_start_matches("set") {
+                    "Int8" => ElementKind::Int8,
+                    "Uint8" => ElementKind::Uint8,
+                    "Int16" => ElementKind::Int16,
+                    "Uint16" => ElementKind::Uint16,
+                    "Int32" => ElementKind::Int32,
+                    "Uint32" => ElementKind::Uint32,
+                    "Float32" => ElementKind::Float32,
+                    "Float64" => ElementKind::Float64,
+                    _ => return Err(Error::type_error("unknown DataView operation")),
+                };
+                if method.starts_with("get") {
+                    let little = args.get(1).is_some_and(Value::truthy);
+                    let value = view.get(offset, kind, little).ok_or_else(|| {
+                        Error::new("RangeError", "Offset is outside the bounds of the DataView")
+                    })?;
+                    Some(Value::Number(value))
+                } else {
+                    let little = args.get(2).is_some_and(Value::truthy);
+                    if !view.set(offset, kind, little, &a1) {
+                        return Err(Error::new(
+                            "RangeError",
+                            "Offset is outside the bounds of the DataView",
+                        ));
+                    }
+                    Some(Value::Undefined)
+                }
+            }
             "Uint8Array" | "Uint8ClampedArray" | "Uint16Array" | "Uint32Array" | "Int8Array"
             | "Int16Array" | "Int32Array" | "Float32Array" | "Float64Array" => {
-                Some(make_typed(name, &a0, &a1, args.get(2))?)
+                let result = make_typed(name, &a0, &a1, args.get(2))?;
+                if std::env::var_os("CHUZZ_TRACE_TA").is_some()
+                    && TypedArray::of(&result).is_some_and(|view| view.len() == Some(0))
+                {
+                    eprintln!(
+                        "ta trace: new {name} len=0 a0={} a1={} stack={:?}",
+                        super::describe_trace_value(&a0, 2),
+                        super::describe_trace_value(&a1, 2),
+                        self.call_stack
+                            .iter()
+                            .rev()
+                            .take(10)
+                            .collect::<Vec<_>>()
+                    );
+                }
+                Some(result)
             }
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
                 let error = Value::error(name, args_string(&args, 0, ""));
@@ -1720,19 +1890,22 @@ impl<B: RuntimeBridge> Guest<B> {
             | "Int16Array.toString"
             | "Int32Array.toString"
             | "Float32Array.toString"
-            | "Float64Array.toString" => Some(Value::string(
-                self.array_values(doc, &this)?
-                    .iter()
-                    .map(|value| {
-                        if matches!(value, Value::Null | Value::Undefined) {
-                            String::new()
-                        } else {
-                            string(value)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
-            )),
+            | "Float64Array.toString" => {
+                let values = self.array_values(doc, &this)?;
+                let mut parts = Vec::with_capacity(values.len());
+                for value in &values {
+                    if matches!(value, Value::Null | Value::Undefined) {
+                        parts.push(String::new());
+                    } else if matches!(value, Value::Object(_))
+                        && !matches!(value.kind().as_str(), "Function" | "Native")
+                    {
+                        parts.push(self.coerce_string(doc, value)?);
+                    } else {
+                        parts.push(string(value));
+                    }
+                }
+                Some(Value::string(parts.join(",")))
+            }
             "Error.toString"
             | "TypeError.toString"
             | "RangeError.toString"
@@ -2151,18 +2324,20 @@ impl<B: RuntimeBridge> Guest<B> {
                 }
                 Value::array(out)
             }
-            "join" => Value::string(
-                xs.iter()
-                    .map(|v| {
-                        if matches!(v, Value::Null | Value::Undefined) {
-                            String::new()
-                        } else {
-                            string(v)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(&args_string(&args, 0, ",")),
-            ),
+            "join" => {
+                let separator = args_string(&args, 0, ",");
+                let mut parts = Vec::with_capacity(xs.len());
+                for v in &xs {
+                    if matches!(v, Value::Null | Value::Undefined) {
+                        parts.push(String::new());
+                    } else if matches!(v, Value::Object(_)) {
+                        parts.push(self.coerce_string(doc, v)?);
+                    } else {
+                        parts.push(string(v));
+                    }
+                }
+                Value::string(parts.join(&separator))
+            }
             "includes" | "indexOf" | "lastIndexOf" => {
                 let start = if args.len() > 1 {
                     index(&a1, xs.len())
@@ -2425,12 +2600,25 @@ impl<B: RuntimeBridge> Guest<B> {
             "subarray" => {
                 let start = index(arg(0), length);
                 let end = args.get(1).map_or(length, |value| index(value, length));
-                Ok(TypedArray::new_value(
+                let result = TypedArray::new_value(
                     &this.kind(),
                     view.buffer.clone(),
                     view.offset + start * view.width(),
                     end.saturating_sub(start),
-                ))
+                );
+                if std::env::var_os("CHUZZ_TRACE_TA").is_some()
+                    && TypedArray::of(&result).is_some_and(|v| v.len() == Some(0))
+                {
+                    eprintln!(
+                        "ta trace: subarray empty name={name} this_len={length} start={start} end={end} stack={:?}",
+                        self.call_stack
+                            .iter()
+                            .rev()
+                            .take(10)
+                            .collect::<Vec<_>>()
+                    );
+                }
+                Ok(result)
             }
             "keys" | "values" | "entries" => Ok(new_iterator(IteratorSource::Typed(
                 view,
@@ -2443,7 +2631,20 @@ impl<B: RuntimeBridge> Guest<B> {
             _ => {
                 let result = self.array_method(doc, name, this.clone(), args)?;
                 if matches!(method, "filter" | "slice" | "map") {
-                    make_typed(&this.kind(), &result, &Value::Undefined, None)
+                    let typed = make_typed(&this.kind(), &result, &Value::Undefined, None)?;
+                    if std::env::var_os("CHUZZ_TRACE_TA").is_some()
+                        && TypedArray::of(&typed).is_some_and(|v| v.len() == Some(0))
+                    {
+                        eprintln!(
+                            "ta trace: {method} empty name={name} this_len={length} stack={:?}",
+                            self.call_stack
+                                .iter()
+                                .rev()
+                                .take(10)
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                    Ok(typed)
                 } else {
                     Ok(result)
                 }

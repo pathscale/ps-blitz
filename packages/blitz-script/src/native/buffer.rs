@@ -108,6 +108,99 @@ fn payload<T: Any>(value: &Value) -> Option<Rc<T>> {
     value.as_object()?.borrow().payload.clone()?.downcast().ok()
 }
 
+/// An ECMAScript `DataView`: a typed window over an `ArrayBuffer` with
+/// explicit endianness on every read and write.
+pub(super) struct DataView {
+    pub(super) buffer: Value,
+    pub(super) offset: usize,
+    pub(super) length: usize,
+    backing: Rc<ArrayBuffer>,
+}
+
+impl DataView {
+    pub(super) fn new_value(buffer: Value, offset: usize, length: usize) -> Option<Value> {
+        let backing = ArrayBuffer::of(&buffer)?;
+        let value = Value::object("DataView");
+        value.as_object().unwrap().borrow_mut().payload = Some(Rc::new(Self {
+            buffer,
+            offset,
+            length,
+            backing,
+        }));
+        Some(value)
+    }
+
+    pub(super) fn of(value: &Value) -> Option<Rc<Self>> {
+        payload(value)
+    }
+
+    pub(super) fn len(&self) -> Option<usize> {
+        self.backing.len().map(|_| self.length)
+    }
+
+    pub(super) fn get(&self, offset: usize, kind: ElementKind, little_endian: bool) -> Option<f64> {
+        let width = kind.width();
+        let mut bytes = {
+            let guard = self.backing.0.borrow();
+            let all = guard.as_ref()?;
+            if offset.checked_add(width)? > self.length {
+                return None;
+            }
+            let start = self.offset + offset;
+            all[start..start + width].to_vec()
+        };
+        if width > 1 && little_endian {
+            bytes.reverse();
+        }
+        Some(match kind {
+            ElementKind::Uint8 | ElementKind::Uint8Clamped => f64::from(bytes[0]),
+            ElementKind::Int8 => f64::from(bytes[0] as i8),
+            ElementKind::Uint16 => f64::from(u16::from_be_bytes(bytes[..2].try_into().ok()?)),
+            ElementKind::Int16 => f64::from(i16::from_be_bytes(bytes[..2].try_into().ok()?)),
+            ElementKind::Uint32 => f64::from(u32::from_be_bytes(bytes[..4].try_into().ok()?)),
+            ElementKind::Int32 => f64::from(i32::from_be_bytes(bytes[..4].try_into().ok()?)),
+            ElementKind::Float32 => f64::from(f32::from_be_bytes(bytes[..4].try_into().ok()?)),
+            ElementKind::Float64 => f64::from_be_bytes(bytes[..8].try_into().ok()?),
+        })
+    }
+
+    pub(super) fn set(
+        &self,
+        offset: usize,
+        kind: ElementKind,
+        little_endian: bool,
+        value: &Value,
+    ) -> bool {
+        let width = kind.width();
+        let n = number(value);
+        let mut bytes = [0u8; 8];
+        match kind {
+            ElementKind::Uint8 | ElementKind::Int8 => bytes[0] = wrap_integer(n, 8) as u8,
+            ElementKind::Uint8Clamped => bytes[0] = n.clamp(0.0, 255.0).round_ties_even() as u8,
+            ElementKind::Uint16 | ElementKind::Int16 => {
+                bytes[..2].copy_from_slice(&(wrap_integer(n, 16) as u16).to_be_bytes());
+            }
+            ElementKind::Uint32 | ElementKind::Int32 => {
+                bytes[..4].copy_from_slice(&wrap_integer(n, 32).to_be_bytes());
+            }
+            ElementKind::Float32 => bytes[..4].copy_from_slice(&(n as f32).to_be_bytes()),
+            ElementKind::Float64 => bytes = n.to_be_bytes(),
+        }
+        if width > 1 && little_endian {
+            bytes[..width].reverse();
+        }
+        let mut guard = self.backing.0.borrow_mut();
+        if let Some(all) = guard.as_mut() {
+            if offset + width <= self.length {
+                let start = self.offset + offset;
+                all[start..start + width].copy_from_slice(&bytes[..width]);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 impl Object {
     pub(super) fn binary_index(&self, key: &str) -> Option<usize> {
         let payload = self.payload.as_deref()?;
@@ -131,6 +224,14 @@ impl Object {
                     .parse()
                     .ok()
                     .map(|index| view.get(index).unwrap_or_default()),
+            };
+        }
+        if let Some(view) = payload.downcast_ref::<DataView>() {
+            return match key {
+                "buffer" => Some(view.buffer.clone()),
+                "byteLength" => Some(Value::Number(view.len().unwrap_or(0) as f64)),
+                "byteOffset" => Some(Value::Number(view.len().map_or(0, |_| view.offset) as f64)),
+                _ => None,
             };
         }
         let buffer = payload.downcast_ref::<ArrayBuffer>()?;

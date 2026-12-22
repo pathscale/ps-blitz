@@ -1,10 +1,169 @@
 use super::*;
-use regex::{Captures, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 
 const MAX_PATTERN: usize = 65_536;
 const MAX_MATCHES: usize = 65_536;
 
-fn compiled(value: &Value) -> Result<Rc<Regex>> {
+/// A compiled JavaScript regular expression.
+///
+/// The `regex` crate is the fast path, but it rejects ECMAScript look-around
+/// and backreferences; real pages (Google's reCAPTCHA bundle among them)
+/// build `RegExp`s with `(?!...)` and expect them to work. When `regex`
+/// refuses a pattern, compile it with `regress` (the ECMAScript engine) so
+/// the page keeps running instead of failing on `new RegExp`.
+enum RegexEngine {
+    Fast(Regex),
+    Ecma(regress::Regex),
+}
+
+pub(super) struct CompiledPattern {
+    pub(super) source: String,
+    engine: RegexEngine,
+}
+
+#[derive(Clone)]
+struct CaptureSet {
+    groups: Vec<Option<(usize, usize)>>,
+}
+
+impl CaptureSet {
+    fn get(&self, index: usize) -> Option<(usize, usize)> {
+        self.groups.get(index).copied().flatten()
+    }
+    fn len(&self) -> usize {
+        self.groups.len()
+    }
+}
+
+impl CompiledPattern {
+    fn build(source: &str, flags: &str) -> Result<Self, String> {
+        let fast = RegexBuilder::new(source)
+            .case_insensitive(flags.contains('i'))
+            .multi_line(flags.contains('m'))
+            .dot_matches_new_line(flags.contains('s'))
+            .size_limit(4 * 1024 * 1024)
+            .dfa_size_limit(4 * 1024 * 1024)
+            .nest_limit(128)
+            .build();
+        let engine = match fast {
+            Ok(regex) => RegexEngine::Fast(regex),
+            Err(fast_error) => match regress::Regex::with_flags(source, flags) {
+                Ok(regex) => RegexEngine::Ecma(regex),
+                Err(_) => return Err(fast_error.to_string()),
+            },
+        };
+        Ok(Self {
+            source: source.to_owned(),
+            engine,
+        })
+    }
+
+    fn captures_at(&self, text: &str, start: usize) -> Option<CaptureSet> {
+        let trace = std::env::var_os("CHUZZ_TRACE_WORKER").is_some() && text.len() > 200;
+        if trace {
+            eprintln!(
+                "regex captures_at engine={} pat={:?} text_len={} start={}",
+                if matches!(self.engine, RegexEngine::Fast(_)) { "fast" } else { "ecma" },
+                self.source.chars().take(100).collect::<String>(),
+                text.len(),
+                start
+            );
+        }
+        let result = match &self.engine {
+            RegexEngine::Fast(regex) => regex.captures_at(text, start).map(|captures| CaptureSet {
+                groups: captures
+                    .iter()
+                    .map(|capture| capture.map(|matched| (matched.start(), matched.end())))
+                    .collect(),
+            }),
+            RegexEngine::Ecma(regex) => {
+                regex.find_from(text, start).next().map(|matched| CaptureSet {
+                    groups: (0..=matched.captures.len())
+                        .map(|index| matched.group(index).map(|range| (range.start, range.end)))
+                        .collect(),
+                })
+            }
+        };
+        if trace {
+            eprintln!("regex captures_at done matched={}", result.is_some());
+        }
+        result
+    }
+
+    fn find_from(&self, text: &str, start: usize) -> Option<(usize, usize)> {
+        let trace = std::env::var_os("CHUZZ_TRACE_WORKER").is_some() && text.len() > 200;
+        if trace {
+            eprintln!(
+                "regex find_from engine={} pat={:?} text_len={} start={}",
+                if matches!(self.engine, RegexEngine::Fast(_)) { "fast" } else { "ecma" },
+                self.source.chars().take(100).collect::<String>(),
+                text.len(),
+                start
+            );
+        }
+        let result = match &self.engine {
+            RegexEngine::Fast(regex) => regex
+                .find_at(text, start)
+                .map(|matched| (matched.start(), matched.end())),
+            RegexEngine::Ecma(regex) => regex
+                .find_from(text, start)
+                .next()
+                .map(|matched| (matched.range.start, matched.range.end)),
+        };
+        if trace {
+            eprintln!("regex find_from done matched={}", result.is_some());
+        }
+        result
+    }
+
+    fn captures_all(&self, text: &str, limit: usize) -> Vec<CaptureSet> {
+        match &self.engine {
+            RegexEngine::Fast(regex) => regex
+                .captures_iter(text)
+                .take(limit)
+                .map(|captures| CaptureSet {
+                    groups: captures
+                        .iter()
+                        .map(|capture| capture.map(|matched| (matched.start(), matched.end())))
+                        .collect(),
+                })
+                .collect(),
+            RegexEngine::Ecma(_) => {
+                let mut out = Vec::new();
+                let mut pos = 0usize;
+                while out.len() < limit && pos <= text.len() {
+                    let Some(captures) = self.captures_at(text, pos) else {
+                        break;
+                    };
+                    let Some((start, end)) = captures.get(0) else {
+                        break;
+                    };
+                    out.push(captures);
+                    if end > start {
+                        pos = end;
+                    } else {
+                        // Zero-length match: step past it by one character, as
+                        // the ECMAScript iteration helpers do.
+                        let mut next = end;
+                        while next < text.len() {
+                            next += 1;
+                            if text.is_char_boundary(next) {
+                                break;
+                            }
+                        }
+                        if next == end {
+                            break;
+                        }
+                        pos = next;
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+fn compiled(value: &Value) -> Result<Rc<CompiledPattern>> {
     value
         .as_object()
         .and_then(|object| {
@@ -12,7 +171,7 @@ fn compiled(value: &Value) -> Result<Rc<Regex>> {
                 .borrow()
                 .payload
                 .as_ref()
-                .and_then(|payload| Rc::clone(payload).downcast::<Regex>().ok())
+                .and_then(|payload| Rc::clone(payload).downcast::<CompiledPattern>().ok())
         })
         .ok_or_else(|| Error::type_error("receiver is not a compiled regular expression"))
 }
@@ -29,10 +188,11 @@ fn byte_offset(text: &str, utf16: usize) -> Option<usize> {
     }
     (count == utf16).then_some(text.len())
 }
-fn replacement_text(template: &str, captures: &Captures<'_>, input: &str) -> String {
-    let Some(whole) = captures.get(0) else {
+fn replacement_text(template: &str, captures: &CaptureSet, input: &str) -> String {
+    let Some((whole_start, whole_end)) = captures.get(0) else {
         return String::new();
     };
+    let whole = &input[whole_start..whole_end];
     let mut result = String::new();
     let mut chars = template.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -47,15 +207,15 @@ fn replacement_text(template: &str, captures: &Captures<'_>, input: &str) -> Str
             }
             Some('&') => {
                 chars.next();
-                result.push_str(whole.as_str());
+                result.push_str(whole);
             }
             Some('`') => {
                 chars.next();
-                result.push_str(&input[..whole.start()]);
+                result.push_str(&input[..whole_start]);
             }
             Some('\'') => {
                 chars.next();
-                result.push_str(&input[whole.end()..]);
+                result.push_str(&input[whole_end..]);
             }
             Some(digit) if digit.is_ascii_digit() && digit != '0' => {
                 chars.next();
@@ -69,8 +229,8 @@ fn replacement_text(template: &str, captures: &Captures<'_>, input: &str) -> Str
                     }
                 }
                 if index < captures.len() {
-                    if let Some(value) = captures.get(index) {
-                        result.push_str(value.as_str());
+                    if let Some((start, end)) = captures.get(index) {
+                        result.push_str(&input[start..end]);
                     }
                 } else {
                     result.push('$');
@@ -139,15 +299,8 @@ impl<B: RuntimeBridge> Guest<B> {
                     }
                     seen.push(flag);
                 }
-                let regex = RegexBuilder::new(&source)
-                    .case_insensitive(flags.contains('i'))
-                    .multi_line(flags.contains('m'))
-                    .dot_matches_new_line(flags.contains('s'))
-                    .size_limit(4 * 1024 * 1024)
-                    .dfa_size_limit(4 * 1024 * 1024)
-                    .nest_limit(128)
-                    .build()
-                    .map_err(|error| Error::syntax(error.to_string()))?;
+                let regex = CompiledPattern::build(&source, &flags)
+                    .map_err(|error| Error::syntax(error))?;
                 let value = Value::object("RegExp");
                 if let Some(object) = value.as_object() {
                     object.borrow_mut().payload = Some(Rc::new(regex));
@@ -182,7 +335,7 @@ impl<B: RuntimeBridge> Guest<B> {
                         !this.get("sticky").truthy()
                             || captures
                                 .get(0)
-                                .is_some_and(|matched| Some(matched.start()) == start)
+                                .is_some_and(|matched| Some(matched.0) == start)
                     });
                 let Some(captures) = captures else {
                     if indexed {
@@ -198,7 +351,7 @@ impl<B: RuntimeBridge> Guest<B> {
                     if let Some(whole) = captures.get(0) {
                         this.put(
                             "lastIndex",
-                            Value::Number(utf16_offset(&input, whole.end()) as f64),
+                            Value::Number(utf16_offset(&input, whole.1) as f64),
                         );
                     }
                 }
@@ -206,11 +359,10 @@ impl<B: RuntimeBridge> Guest<B> {
                     return Ok(Some(Value::Bool(true)));
                 }
                 let value = Value::array(
-                    captures
-                        .iter()
-                        .map(|capture| {
-                            capture
-                                .map_or(Value::Undefined, |capture| Value::string(capture.as_str()))
+                    (0..captures.len())
+                        .map(|index| match captures.get(index) {
+                            Some((start, end)) => Value::string(&input[start..end]),
+                            None => Value::Undefined,
                         })
                         .collect(),
                 );
@@ -219,7 +371,7 @@ impl<B: RuntimeBridge> Guest<B> {
                     Value::Number(
                         captures
                             .get(0)
-                            .map_or(0, |matched| utf16_offset(&input, matched.start()))
+                            .map_or(0, |matched| utf16_offset(&input, matched.0))
                             as f64,
                     ),
                 );
@@ -279,8 +431,8 @@ impl<B: RuntimeBridge> Guest<B> {
                 if operation == "search" {
                     return Ok(Some(Value::Number(
                         regex
-                            .find(&input)
-                            .map_or(-1.0, |matched| utf16_offset(&input, matched.start()) as f64),
+                            .find_from(&input, 0)
+                            .map_or(-1.0, |matched| utf16_offset(&input, matched.0) as f64),
                     )));
                 }
                 if operation == "match" && !global {
@@ -293,9 +445,10 @@ impl<B: RuntimeBridge> Guest<B> {
                 }
                 if operation == "match" {
                     let values = regex
-                        .find_iter(&input)
-                        .take(MAX_MATCHES)
-                        .map(|matched| Value::string(matched.as_str()))
+                        .captures_all(&input, MAX_MATCHES)
+                        .into_iter()
+                        .filter_map(|captures| captures.get(0))
+                        .map(|(start, end)| Value::string(&input[start..end]))
                         .collect::<Vec<_>>();
                     return Ok(Some(if values.is_empty() {
                         Value::Null
@@ -311,20 +464,21 @@ impl<B: RuntimeBridge> Guest<B> {
                         .min(MAX_MATCHES);
                     let mut result = Vec::new();
                     let mut end = 0;
-                    for captures in regex.captures_iter(&input).take(MAX_MATCHES) {
-                        let Some(matched) = captures.get(0) else {
+                    for captures in regex.captures_all(&input, MAX_MATCHES) {
+                        let Some((matched_start, matched_end)) = captures.get(0) else {
                             continue;
                         };
-                        if matched.start() == matched.end() && matched.start() == end {
+                        if matched_start == matched_end && matched_start == end {
                             continue;
                         }
-                        result.push(Value::string(&input[end..matched.start()]));
-                        for capture in captures.iter().skip(1) {
-                            result.push(capture.map_or(Value::Undefined, |capture| {
-                                Value::string(capture.as_str())
-                            }));
+                        result.push(Value::string(&input[end..matched_start]));
+                        for index in 1..captures.len() {
+                            result.push(match captures.get(index) {
+                                Some((start, end)) => Value::string(&input[start..end]),
+                                None => Value::Undefined,
+                            });
                         }
-                        end = matched.end();
+                        end = matched_end;
                         if result.len() >= limit {
                             break;
                         }
@@ -342,25 +496,21 @@ impl<B: RuntimeBridge> Guest<B> {
                     let mut result = String::new();
                     let mut end = 0;
                     for captures in
-                        regex
-                            .captures_iter(&input)
-                            .take(if global { MAX_MATCHES } else { 1 })
+                        regex.captures_all(&input, if global { MAX_MATCHES } else { 1 })
                     {
                         self.tick()?;
-                        let Some(matched) = captures.get(0) else {
+                        let Some((matched_start, matched_end)) = captures.get(0) else {
                             continue;
                         };
-                        result.push_str(&input[end..matched.start()]);
+                        result.push_str(&input[end..matched_start]);
                         if matches!(replacement.kind().as_str(), "Native" | "Function") {
-                            let mut args = captures
-                                .iter()
-                                .map(|capture| {
-                                    capture.map_or(Value::Undefined, |capture| {
-                                        Value::string(capture.as_str())
-                                    })
+                            let mut args = (0..captures.len())
+                                .map(|index| match captures.get(index) {
+                                    Some((start, end)) => Value::string(&input[start..end]),
+                                    None => Value::Undefined,
                                 })
                                 .collect::<Vec<_>>();
-                            args.push(Value::Number(utf16_offset(&input, matched.start()) as f64));
+                            args.push(Value::Number(utf16_offset(&input, matched_start) as f64));
                             args.push(Value::string(&input));
                             result.push_str(
                                 &self
@@ -374,7 +524,7 @@ impl<B: RuntimeBridge> Guest<B> {
                                 &input,
                             ));
                         }
-                        end = matched.end();
+                        end = matched_end;
                     }
                     result.push_str(&input[end..]);
                     return Ok(Some(Value::string(result)));

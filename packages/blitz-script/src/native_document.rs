@@ -235,6 +235,7 @@ where
 {
     document: BaseDocument,
     scripts: Vec<DocumentScript>,
+    executed_scripts: std::collections::HashSet<NodeId>,
     base_url: Option<Url>,
     fetcher: Box<dyn ScriptFetcher>,
     extension: Option<DocumentHostExtension<G>>,
@@ -377,6 +378,7 @@ where
         Ok(Self {
             document,
             scripts,
+            executed_scripts: std::collections::HashSet::new(),
             base_url,
             fetcher,
             extension: None,
@@ -386,6 +388,128 @@ where
             retired: false,
             _host: PhantomData,
         })
+    }
+
+    fn execute_one_script(&mut self, script: &DocumentScript) -> Result<(), String> {
+        let extension = self.extension.as_mut().ok_or_else(|| {
+            String::from("cannot execute scripts before a native host is attached")
+        })?;
+        let source_url = script
+            .src
+            .as_deref()
+            .map(|src| resolve_script_url(self.base_url.as_ref(), src))
+            .transpose()?;
+        let source = match (script.src.as_deref(), source_url.as_ref()) {
+            (Some(_), Some(url)) => self
+                .fetcher
+                .fetch_for_document(url, self.base_url.as_ref())
+                .map_err(|error| format!("failed to fetch script {url}: {error}"))?,
+            _ => script.source.clone(),
+        };
+
+        if matches!(&script.kind, ScriptKind::ImportMap) {
+            let guest = extension.guest_mut();
+            if !guest.supports_import_maps() {
+                return Err(String::from(
+                    "the attached native guest does not support import maps",
+                ));
+            }
+            guest
+                .install_import_map(&source, source_url.as_ref().or(self.base_url.as_ref()))
+                .map_err(|error| format!("failed to install import map: {error:?}"))?;
+            return Ok(());
+        }
+
+        if matches!(&script.kind, ScriptKind::Module) {
+            let guest = extension.guest_mut();
+            if !guest.supports_modules() {
+                return Err(String::from(
+                    "the attached native guest does not support modules",
+                ));
+            }
+        }
+
+        extension
+            .guest_mut()
+            .execute_source(
+                &mut self.document,
+                &source,
+                source_url.as_ref().or(self.base_url.as_ref()),
+                &script.kind,
+            )
+            .map_err(|error| {
+                let label = source_url
+                    .as_ref()
+                    .map(|url| url.to_string())
+                    .unwrap_or_else(|| String::from("<inline>"));
+                if std::env::var_os("CHUZZ_DEBUG_PARSE").is_some() {
+                    let rendered = format!("{error:?}");
+                    if let Some(rest) = rendered
+                        .find("SyntaxError at ")
+                        .map(|start| &rendered[start + "SyntaxError at ".len()..])
+                    {
+                        let mut coords = rest.splitn(2, ':');
+                        let line_no: usize = coords.next().unwrap_or("0").parse().unwrap_or(0);
+                        let col_no: usize = coords
+                            .next()
+                            .unwrap_or("0")
+                            .split(':')
+                            .next()
+                            .unwrap_or("0")
+                            .trim()
+                            .parse()
+                            .unwrap_or(0);
+                        eprintln!(
+                            "chuzz: parse error in {label} ({} bytes, {} lines) at {line_no}:{col_no}",
+                            source.len(),
+                            source.lines().count()
+                        );
+                        if let Some(line) = source.lines().nth(line_no.saturating_sub(1)) {
+                            let start = col_no.saturating_sub(60);
+                            let end = (col_no + 60).min(line.len());
+                            let snippet: String = line
+                                .get(start..end)
+                                .unwrap_or("")
+                                .chars()
+                                .rev()
+                                .take(60)
+                                .collect::<String>()
+                                .chars()
+                                .rev()
+                                .collect();
+                            eprintln!("chuzz: line {line_no} len={} around col {col_no}: {snippet}", line.len());
+                        }
+                    }
+                }
+                format!("native script execution failed in {label}: {error:?}")
+            })
+    }
+
+    fn run_dynamic_scripts(&mut self) -> bool {
+        if self.extension.is_none() || self.execution.is_none() {
+            return false;
+        }
+        let mut ran_any = false;
+        for _ in 0..32 {
+            let candidates: Vec<DocumentScript> = document_scripts(&self.document)
+                .into_iter()
+                .filter(|script| {
+                    !self.executed_scripts.contains(&script.node_id)
+                        && (script.src.is_some() || !script.source.trim().is_empty())
+                })
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            for script in candidates {
+                self.executed_scripts.insert(script.node_id);
+                ran_any = true;
+                if let Err(error) = self.execute_one_script(&script) {
+                    self.last_error = Some(error);
+                }
+            }
+        }
+        ran_any
     }
 
     fn execute_all_scripts(&mut self) -> Result<(), String> {
@@ -400,52 +524,32 @@ where
             ));
         }
 
-        for script in &self.scripts {
-            let source_url = script
-                .src
-                .as_deref()
-                .map(|src| resolve_script_url(self.base_url.as_ref(), src))
-                .transpose()?;
-            let source = match (script.src.as_deref(), source_url.as_ref()) {
-                (Some(_), Some(url)) => self
-                    .fetcher
-                    .fetch_for_document(url, self.base_url.as_ref())
-                    .map_err(|error| format!("failed to fetch script {url}: {error}"))?,
-                _ => script.source.clone(),
-            };
-
-            if matches!(&script.kind, ScriptKind::ImportMap) {
-                let guest = extension.guest_mut();
-                if !guest.supports_import_maps() {
-                    return Err(String::from(
-                        "the attached native guest does not support import maps",
-                    ));
-                }
-                guest
-                    .install_import_map(&source, source_url.as_ref().or(self.base_url.as_ref()))
-                    .map_err(|error| format!("failed to install import map: {error:?}"))?;
-                continue;
-            }
-
-            if matches!(&script.kind, ScriptKind::Module) {
-                let guest = extension.guest_mut();
-                if !guest.supports_modules() {
-                    return Err(String::from(
-                        "the attached native guest does not support modules",
-                    ));
-                }
-            }
-
-            extension
-                .guest_mut()
-                .execute_source(
-                    &mut self.document,
-                    &source,
-                    source_url.as_ref().or(self.base_url.as_ref()),
-                    &script.kind,
-                )
-                .map_err(|error| format!("native script execution failed: {error:?}"))?;
+        let initial_scripts = self.scripts.clone();
+        for script in &initial_scripts {
+            self.executed_scripts.insert(script.node_id);
+            self.execute_one_script(script)?;
         }
+        for _ in 0..32 {
+            let dynamic_scripts: Vec<DocumentScript> = document_scripts(&self.document)
+                .into_iter()
+                .filter(|script| {
+                    !self.executed_scripts.contains(&script.node_id)
+                        && (script.src.is_some() || !script.source.trim().is_empty())
+                })
+                .collect();
+            if dynamic_scripts.is_empty() {
+                break;
+            }
+            for script in dynamic_scripts {
+                self.executed_scripts.insert(script.node_id);
+                if let Err(error) = self.execute_one_script(&script) {
+                    self.last_error = Some(error);
+                }
+            }
+        }
+        let extension = self.extension.as_mut().ok_or_else(|| {
+            String::from("cannot execute scripts before a native host is attached")
+        })?;
         extension
             .guest_mut()
             .finish_loading(&mut self.document)
@@ -738,8 +842,9 @@ where
         } else {
             return false;
         };
+        let dynamic_work = self.run_dynamic_scripts();
         let hook_work = self.run_poll_hooks(context.as_ref());
-        self.ensure_live().is_ok() && (hook_work | guest_work)
+        self.ensure_live().is_ok() && (hook_work | guest_work | dynamic_work)
     }
 
     fn poll_for_settle(&mut self, context: Option<Context>, run_timers: bool) -> bool {
@@ -761,8 +866,9 @@ where
         } else {
             return false;
         };
+        let dynamic_work = self.run_dynamic_scripts();
         let hook_work = self.run_poll_hooks(context.as_ref());
-        self.ensure_live().is_ok() && (hook_work | guest_work)
+        self.ensure_live().is_ok() && (hook_work | guest_work | dynamic_work)
     }
 
     fn prepare_teardown(&mut self) {

@@ -74,8 +74,8 @@ fn class_fields(metadata: &Value) -> Vec<(String, Option<Expr>)> {
 enum Flow {
     Normal,
     Return(Value),
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
 }
 
 type ExecResult = Result<Flow>;
@@ -109,14 +109,14 @@ impl<B: RuntimeBridge> Guest<B> {
             match self.exec_statements(doc, prefix, &env)? {
                 Flow::Normal => return self.eval_expr(doc, last, &env),
                 Flow::Return(value) => return Ok(value),
-                Flow::Break | Flow::Continue => {
+                Flow::Break(_) | Flow::Continue(_) => {
                     return Err(Error::syntax("control statement escaped the program"));
                 }
             }
         }
         match self.exec_statements(doc, &program, &env)? {
             Flow::Return(value) => Ok(value),
-            Flow::Normal | Flow::Break | Flow::Continue => Ok(Value::Undefined),
+            Flow::Normal | Flow::Break(_) | Flow::Continue(_) => Ok(Value::Undefined),
         }
     }
 
@@ -260,7 +260,7 @@ impl<B: RuntimeBridge> Guest<B> {
         self.hoist(doc, &function.body, &env)?;
         let returned = match self.exec_statements(doc, &function.body, &env)? {
             Flow::Return(value) => value,
-            Flow::Normal | Flow::Break | Flow::Continue => Value::Undefined,
+            Flow::Normal | Flow::Break(_) | Flow::Continue(_) => Value::Undefined,
         };
         if !construct {
             return Ok(returned);
@@ -347,9 +347,18 @@ impl<B: RuntimeBridge> Guest<B> {
                 "right-hand side of instanceof is not callable",
             ));
         }
-        let mut cursor = value
-            .as_object()
-            .and_then(|object| object.borrow().prototype.clone());
+        let mut cursor = {
+            if let Some(object) = value.as_object() {
+                if object.borrow().prototype.is_none() {
+                    if let Some(prototype) = self.builtin_prototype(&value.kind()) {
+                        object.borrow_mut().prototype = Some(prototype);
+                    }
+                }
+            }
+            value
+                .as_object()
+                .and_then(|object| object.borrow().prototype.clone())
+        };
         let mut remaining = MAX_CALL_DEPTH * 4;
         while let Some(prototype) = cursor {
             if prototype.same(&target) {
@@ -485,6 +494,9 @@ impl<B: RuntimeBridge> Guest<B> {
                     for (_, body) in cases {
                         self.hoist_vars(body, env)?;
                     }
+                }
+                Stmt::Labeled(_, body) => {
+                    self.hoist_vars(std::slice::from_ref(body), env)?;
                 }
                 _ => {}
             }
@@ -679,6 +691,16 @@ impl<B: RuntimeBridge> Guest<B> {
                     .insert("prototype".into(), Property::data(prototype));
             }
         }
+        // `Function.prototype.prototype.constructor === Function`: the
+        // default prototype object points back at its constructor so
+        // `obj.constructor === Class` works.
+        let default_prototype = object
+            .as_object()
+            .and_then(|object| object.borrow().props.get("prototype").cloned())
+            .map(|property| property.value);
+        if let Some(prototype) = default_prototype {
+            prototype.put("constructor", object.clone());
+        }
         let self_ref = Value::object("FunctionSelfRef");
         if let (Some(reference), Some(function_object)) = (self_ref.as_object(), object.as_object())
         {
@@ -711,14 +733,28 @@ impl<B: RuntimeBridge> Guest<B> {
             match self.exec_stmt(doc, statement, env)? {
                 Flow::Normal => {}
                 Flow::Return(value) => return Ok(Flow::Return(value)),
-                Flow::Break => return Ok(Flow::Break),
-                Flow::Continue => return Ok(Flow::Continue),
+                Flow::Break(label) => return Ok(Flow::Break(label)),
+                Flow::Continue(label) => return Ok(Flow::Continue(label)),
             }
         }
         Ok(Flow::Normal)
     }
 
     fn exec_stmt(&mut self, doc: &mut BaseDocument, stmt: &Stmt, env: &Env) -> ExecResult {
+        self.exec_stmt_labeled(doc, stmt, env, None)
+    }
+
+    fn exec_stmt_labeled(
+        &mut self,
+        doc: &mut BaseDocument,
+        stmt: &Stmt,
+        env: &Env,
+        active_label: Option<&str>,
+    ) -> ExecResult {
+        let matches_label = |target: &Option<String>| match target {
+            None => true,
+            Some(name) => active_label == Some(name.as_str()),
+        };
         match stmt {
             Stmt::Empty => Ok(Flow::Normal),
             Stmt::Expr(expr) => {
@@ -767,8 +803,9 @@ impl<B: RuntimeBridge> Guest<B> {
                 while self.eval_expr(doc, test, env)?.truthy() {
                     self.tick()?;
                     match self.exec_stmt(doc, body, env)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
+                        Flow::Normal => {}
+                        Flow::Continue(lbl) if matches_label(&lbl) => {}
+                        Flow::Break(lbl) if matches_label(&lbl) => break,
                         other => return Ok(other),
                     }
                 }
@@ -778,8 +815,9 @@ impl<B: RuntimeBridge> Guest<B> {
                 loop {
                     self.tick()?;
                     match self.exec_stmt(doc, body, env)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
+                        Flow::Normal => {}
+                        Flow::Continue(lbl) if matches_label(&lbl) => {}
+                        Flow::Break(lbl) if matches_label(&lbl) => break,
                         other => return Ok(other),
                     }
                     if !self.eval_expr(doc, test, env)?.truthy() {
@@ -811,8 +849,9 @@ impl<B: RuntimeBridge> Guest<B> {
                     }
                     self.tick()?;
                     match self.exec_stmt(doc, body, &loop_env)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
+                        Flow::Normal => {}
+                        Flow::Continue(lbl) if matches_label(&lbl) => {}
+                        Flow::Break(lbl) if matches_label(&lbl) => break,
                         other => return Ok(other),
                     }
                     if let Some(update) = update {
@@ -847,8 +886,9 @@ impl<B: RuntimeBridge> Guest<B> {
                         self.bind_pattern(doc, pattern, value, &loop_env)?;
                     }
                     match self.exec_stmt(doc, body, &loop_env)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
+                        Flow::Normal => {}
+                        Flow::Continue(lbl) if matches_label(&lbl) => {}
+                        Flow::Break(lbl) if matches_label(&lbl) => break,
                         other => return Ok(other),
                     }
                 }
@@ -910,17 +950,25 @@ impl<B: RuntimeBridge> Guest<B> {
                 if let Some(start) = start {
                     for (_, body) in cases.iter().skip(start) {
                         match self.exec_statements(doc, body, &switch_env)? {
-                            Flow::Break => break,
+                            Flow::Break(None) => break,
+                            Flow::Break(Some(lbl)) if active_label == Some(lbl.as_str()) => break,
+                            Flow::Break(lbl) => return Ok(Flow::Break(lbl)),
                             other @ Flow::Return(_) => return Ok(other),
-                            Flow::Continue => return Ok(Flow::Continue),
+                            Flow::Continue(lbl) => return Ok(Flow::Continue(lbl)),
                             Flow::Normal => {}
                         }
                     }
                 }
                 Ok(Flow::Normal)
             }
-            Stmt::Break => Ok(Flow::Break),
-            Stmt::Continue => Ok(Flow::Continue),
+            Stmt::Labeled(label, inner) => {
+                match self.exec_stmt_labeled(doc, inner, env, Some(label.as_str()))? {
+                    Flow::Break(Some(ref target)) if target == label => Ok(Flow::Normal),
+                    other => Ok(other),
+                }
+            }
+            Stmt::Break(label) => Ok(Flow::Break(label.clone())),
+            Stmt::Continue(label) => Ok(Flow::Continue(label.clone())),
         }
     }
 
@@ -1087,6 +1135,16 @@ impl<B: RuntimeBridge> Guest<B> {
             }
             Expr::Assign(op, target, rhs) => {
                 if op == "=" {
+                    // ECMAScript evaluates the assignment target (object and
+                    // computed key) before the right-hand side. Minified code
+                    // depens on that: `(b = fn, b[S[1]]).keys = b[S[1]].values`.
+                    if let Expr::Member(object, key) = target.as_ref() {
+                        let object = self.eval_expr(doc, object, env)?;
+                        let key = property_key(&self.eval_expr(doc, key, env)?);
+                        let value = self.eval_expr(doc, rhs, env)?;
+                        self.set_property(doc, &object, &key, value.clone())?;
+                        return Ok(value);
+                    }
                     let value = self.eval_expr(doc, rhs, env)?;
                     self.assign_target(doc, target, env, value.clone())?;
                     return Ok(value);
@@ -1275,7 +1333,8 @@ impl<B: RuntimeBridge> Guest<B> {
                             text.push_str(&String::from_utf16_lossy(units))
                         }
                         TemplatePart::Expression(expr) => {
-                            text.push_str(&self.eval_expr(doc, expr, env)?.text())
+                            let value = self.eval_expr(doc, expr, env)?;
+                            text.push_str(&self.coerce_string(doc, &value)?);
                         }
                     }
                 }
@@ -1415,6 +1474,7 @@ impl<B: RuntimeBridge> Guest<B> {
             }
         }
         function.put("prototype", prototype.clone());
+        prototype.put("constructor", function.clone());
         if let Some(function_data) = function
             .as_object()
             .and_then(|object| object.borrow().function.clone())
@@ -1441,6 +1501,68 @@ impl<B: RuntimeBridge> Guest<B> {
         Ok(function)
     }
 
+    /// ECMAScript `ToPrimitive`. Native `.text()` only knows built-in
+    /// shapes; user objects (SafeHTML wrappers, custom classes) carry their
+    /// string form through `toString`/`valueOf`. Failures fall back to the
+    /// text form rather than throwing, so native conversions stay total.
+    pub(super) fn to_primitive(
+        &mut self,
+        doc: &mut BaseDocument,
+        value: &Value,
+        hint: &str,
+    ) -> Result<Value> {
+        if !matches!(value, Value::Object(_)) || value.kind() == "Symbol" {
+            return Ok(value.clone());
+        }
+        let exotic = self
+            .get_property(doc, value, "@@Symbol.toPrimitive")
+            .ok()
+            .unwrap_or(Value::Undefined);
+        if super::proxy::is_callable(&exotic) {
+            let hint = match hint {
+                "string" | "number" => hint,
+                _ => "default",
+            };
+            if let Ok(converted) =
+                self.call(doc, exotic, value.clone(), vec![Value::string(hint)], false)
+                && !matches!(converted, Value::Object(_))
+            {
+                return Ok(converted);
+            }
+        }
+        let order: [&str; 2] = if hint == "string" {
+            ["toString", "valueOf"]
+        } else {
+            ["valueOf", "toString"]
+        };
+        for name in order {
+            let Ok(method) = self.get_property(doc, value, name) else {
+                continue;
+            };
+            if !super::proxy::is_callable(&method) {
+                continue;
+            }
+            if let Ok(converted) = self.call(doc, method, value.clone(), Vec::new(), false)
+                && !matches!(converted, Value::Object(_))
+            {
+                return Ok(converted);
+            }
+        }
+        Ok(Value::string(value.text()))
+    }
+
+    /// JavaScript `ToString`: ToPrimitive then text.
+    pub(super) fn coerce_string(
+        &mut self,
+        doc: &mut BaseDocument,
+        value: &Value,
+    ) -> Result<String> {
+        match self.to_primitive(doc, value, "string")? {
+            Value::Object(_) => Ok(value.text()),
+            primitive => Ok(primitive.text()),
+        }
+    }
+
     fn binary(
         &mut self,
         doc: &mut BaseDocument,
@@ -1456,10 +1578,20 @@ impl<B: RuntimeBridge> Guest<B> {
         };
         Ok(match op {
             "+" => {
+                let left = if matches!(left, Value::Object(_)) {
+                    self.to_primitive(doc, &left, "default")?
+                } else {
+                    left
+                };
+                let right = if matches!(right, Value::Object(_)) {
+                    self.to_primitive(doc, &right, "default")?
+                } else {
+                    right
+                };
                 if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
                     Value::string(format!("{}{}", left.text(), right.text()))
                 } else {
-                    Value::Number(ln + rn)
+                    Value::Number(to_number(&left) + to_number(&right))
                 }
             }
             "-" => Value::Number(ln - rn),

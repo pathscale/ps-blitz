@@ -117,16 +117,9 @@ fn elements_by_tag(doc: &BaseDocument, root: NodeId, tag: &str) -> Vec<NodeId> {
 }
 
 fn scoped_query(doc: &BaseDocument, root: NodeId, selector: &str) -> Result<Vec<NodeId>> {
-    let matches = doc.query_selector_all(selector).map_err(dom_error)?;
-    let mut out = Vec::new();
-    for candidate in matches {
-        if candidate != root
-            && blitz_dom_api::node::contains(doc, root, candidate).map_err(dom_error)?
-        {
-            out.push(candidate);
-        }
-    }
-    Ok(out)
+    // The scope is the node's own subtree, attached or detached; the
+    // document-wide query would miss detached subtrees entirely.
+    blitz_dom_api::document::query_selector_all_in(doc, root, selector).map_err(dom_error)
 }
 
 impl<B: RuntimeBridge> Guest<B> {
@@ -292,6 +285,8 @@ impl<B: RuntimeBridge> Guest<B> {
                     blitz_dom_api::document::head(doc).map_err(dom_error)?,
                 )),
                 "readyState" => Some(Value::string(self.ready_state.clone())),
+                "defaultView" => Some(self.global.clone()),
+                "parentWindow" => Some(self.global.clone()),
                 "title" => Some(Value::string(
                     doc.query_selector("title")
                         .ok()
@@ -363,6 +358,11 @@ impl<B: RuntimeBridge> Guest<B> {
         let is_document = node_type == 9;
         let value = match key {
             "nodeType" => Some(Value::number(node_type as f64)),
+            "ownerDocument" => Some(if is_document {
+                Value::Null
+            } else {
+                self.global.get("document")
+            }),
             "nodeName" => Some(Value::string(if is_element {
                 name.to_ascii_uppercase()
             } else {
@@ -602,6 +602,37 @@ impl<B: RuntimeBridge> Guest<B> {
             }
             "attributes" if is_element => Some(attributes_value(doc, id)),
             "hasAttributes" if is_element => Some(Value::native("DOM.Element.hasAttributes")),
+            "click" if is_element => Some(Value::native("DOM.Element.click")),
+            "focus" if is_element => Some(Value::native("DOM.Element.focus")),
+            "blur" if is_element => Some(Value::native("DOM.Element.blur")),
+            "contentWindow" if is_element && name.eq_ignore_ascii_case("iframe") => {
+                let global = self.global.clone();
+                let hook = self.get_property(doc, &global, "__chuzzIframeContentWindow")?;
+                let callable = matches!(
+                    hook.kind().as_str(),
+                    "Function" | "Native" | "BoundFunction"
+                );
+                if callable {
+                    match self.call(
+                        doc,
+                        hook,
+                        global,
+                        vec![Value::number(id.as_u64() as f64)],
+                        false,
+                    ) {
+                        Ok(value) => Some(value),
+                        Err(error) => {
+                            self.report_error(error);
+                            Some(Value::Null)
+                        }
+                    }
+                } else {
+                    Some(Value::Null)
+                }
+            }
+            "contentDocument" if is_element && name.eq_ignore_ascii_case("iframe") => {
+                Some(Value::Null)
+            }
             "content" if is_element && name.eq_ignore_ascii_case("template") => Some(opt_node(
                 self,
                 doc,
@@ -681,6 +712,15 @@ impl<B: RuntimeBridge> Guest<B> {
             "before" if is_element => Some(Value::native("DOM.Element.before")),
             "after" if is_element => Some(Value::native("DOM.Element.after")),
             "replaceWith" if is_element => Some(Value::native("DOM.Element.replaceWith")),
+            "prepend" if is_element || is_document || node_type == 11 => {
+                Some(Value::native("DOM.ParentNode.prepend"))
+            }
+            "append" if is_element || is_document || node_type == 11 => {
+                Some(Value::native("DOM.ParentNode.append"))
+            }
+            "replaceChildren" if is_element || is_document || node_type == 11 => {
+                Some(Value::native("DOM.ParentNode.replaceChildren"))
+            }
             "item" if kind == "NodeList" || kind == "NamedNodeMap" => {
                 Some(Value::native("DOM.NodeList.item"))
             }
@@ -752,7 +792,8 @@ impl<B: RuntimeBridge> Guest<B> {
         };
         let is_element = node.element_data().is_some();
         if key == "textContent" {
-            blitz_dom_api::node::set_text_content(doc, id, &value.text()).map_err(dom_error)?;
+            let text = self.coerce_string(doc, &value)?;
+            blitz_dom_api::node::set_text_content(doc, id, &text).map_err(dom_error)?;
             return Ok(true);
         }
         if is_element {
@@ -775,9 +816,17 @@ impl<B: RuntimeBridge> Guest<B> {
                     return Ok(true);
                 }
                 "innerHTML" => {
-                    let markup = value.text();
+                    let markup = self.coerce_string(doc, &value)?;
                     if markup.len() > MAX_MARKUP_INPUT {
                         return Err(type_error("Markup input exceeds the DOM limit"));
+                    }
+                    if std::env::var_os("CHUZZ_TRACE_DOM").is_some() {
+                        eprintln!(
+                            "dom trace: set innerHTML {:?} len={} head={:?}",
+                            id,
+                            markup.len(),
+                            &markup.chars().take(120).collect::<String>()
+                        );
                     }
                     blitz_dom_api::element::set_inner_html(doc, id, &markup).map_err(dom_error)?;
                     return Ok(true);
@@ -874,6 +923,9 @@ impl<B: RuntimeBridge> Guest<B> {
                 .map_err(dom_error)?,
                 _ => return Err(type_error("Unknown document construction method")),
             };
+            if std::env::var_os("CHUZZ_TRACE_DOM").is_some() {
+                eprintln!("dom trace: {name} -> {id:?} args={:?}", string_arg(&args, 0));
+            }
             return Ok(Some(self.typed_node(doc, id)));
         }
 
@@ -920,15 +972,31 @@ impl<B: RuntimeBridge> Guest<B> {
             } else {
                 blitz_dom_api::document::query_selector(doc, &selector).map_err(dom_error)?
             };
+            if std::env::var_os("CHUZZ_TRACE_DOM").is_some() {
+                eprintln!(
+                    "dom trace: querySelector({selector:?}) root={root:?} -> {found:?}"
+                );
+            }
             return Ok(Some(opt_node(self, doc, found)));
         }
         if name == "DOM.querySelectorAll" || name == "DOM.Element.querySelectorAll" {
             let selector = string_arg(&args, 0);
-            let ids = if name == "DOM.querySelectorAll" {
-                blitz_dom_api::document::query_selector_all(doc, &selector).map_err(dom_error)?
+            let root = if name == "DOM.querySelectorAll" {
+                None
             } else {
-                scoped_query(doc, node_arg(&this)?, &selector)?
+                Some(node_arg(&this)?)
             };
+            let ids = if let Some(root) = root {
+                scoped_query(doc, root, &selector)?
+            } else {
+                blitz_dom_api::document::query_selector_all(doc, &selector).map_err(dom_error)?
+            };
+            if std::env::var_os("CHUZZ_TRACE_DOM").is_some() {
+                eprintln!(
+                    "dom trace: querySelectorAll({selector:?}) root={root:?} -> {}",
+                    ids.len()
+                );
+            }
             return Ok(Some(node_list(self, doc, ids)));
         }
         if name == "DOM.getElementById" {
@@ -949,6 +1017,23 @@ impl<B: RuntimeBridge> Guest<B> {
             if name == "DOM.Element.getElementsByTagName" {
                 ids.retain(|candidate| *candidate != root);
             }
+            if std::env::var_os("CHUZZ_TRACE_DOM").is_some() {
+                let tag = doc
+                    .get_node(root)
+                    .and_then(|node| node.element_data())
+                    .map(|element| element.name.local.to_string());
+                let id = blitz_dom_api::element::get_attribute(doc, root, "id")
+                    .ok()
+                    .flatten();
+                let class = blitz_dom_api::element::get_attribute(doc, root, "class")
+                    .ok()
+                    .flatten();
+                eprintln!(
+                    "dom trace: getElementsByTagName({:?}) root={root:?} tag={tag:?} id={id:?} class={class:?} -> {}",
+                    string_arg(&args, 0),
+                    ids.len()
+                );
+            }
             return Ok(Some(node_list(self, doc, ids)));
         }
         if name == "DOM.getElementsByClassName" || name == "DOM.Element.getElementsByClassName" {
@@ -964,6 +1049,11 @@ impl<B: RuntimeBridge> Guest<B> {
                 .collect();
             if classes.is_empty() {
                 return Ok(Some(node_list(self, doc, Vec::new())));
+            }
+            if std::env::var_os("CHUZZ_TRACE_DOM").is_some() {
+                eprintln!(
+                    "dom trace: getElementsByClassName({classes:?}) root={root:?}"
+                );
             }
             let mut found = Vec::new();
             for candidate in elements_by_tag(doc, root, "*") {
@@ -1209,6 +1299,54 @@ impl<B: RuntimeBridge> Guest<B> {
                     .map(Value::string)
                     .unwrap_or(Value::Null),
             ),
+            "DOM.Element.click" => {
+                let target = self.typed_node(doc, id);
+                let event = Value::object("Event");
+                event.put("type", Value::string("click"));
+                event.put("bubbles", Value::Bool(true));
+                event.put("cancelable", Value::Bool(true));
+                event.put("composed", Value::Bool(true));
+                event.put("isTrusted", Value::Bool(false));
+                event.put("defaultPrevented", Value::Bool(false));
+                event.put("target", Value::Null);
+                event.put("currentTarget", Value::Null);
+                event.put("eventPhase", Value::number(0));
+                event.put("timeStamp", Value::number(0));
+                event.put_hidden("__interface", Value::string("MouseEvent"));
+                event.put("detail", Value::number(1));
+                event.put("button", Value::number(0));
+                event.put("buttons", Value::number(0));
+                event.put("clientX", Value::number(0));
+                event.put("clientY", Value::number(0));
+                event.put("screenX", Value::number(0));
+                event.put("screenY", Value::number(0));
+                event.put("ctrlKey", Value::Bool(false));
+                event.put("shiftKey", Value::Bool(false));
+                event.put("altKey", Value::Bool(false));
+                event.put("metaKey", Value::Bool(false));
+                event.put("view", self.global.clone());
+                self.dispatch_event(doc, target, event)?;
+                Some(Value::Undefined)
+            }
+            "DOM.Element.focus" | "DOM.Element.blur" => {
+                let target = self.typed_node(doc, id);
+                let event_type = if name == "DOM.Element.focus" { "focus" } else { "blur" };
+                let event = Value::object("Event");
+                event.put("type", Value::string(event_type));
+                event.put("bubbles", Value::Bool(false));
+                event.put("cancelable", Value::Bool(false));
+                event.put("composed", Value::Bool(true));
+                event.put("isTrusted", Value::Bool(false));
+                event.put("defaultPrevented", Value::Bool(false));
+                event.put("target", Value::Null);
+                event.put("currentTarget", Value::Null);
+                event.put("eventPhase", Value::number(0));
+                event.put("timeStamp", Value::number(0));
+                event.put_hidden("__interface", Value::string("FocusEvent"));
+                event.put("relatedTarget", Value::Null);
+                self.dispatch_event(doc, target, event)?;
+                Some(Value::Undefined)
+            }
             "DOM.Element.setAttribute" => {
                 blitz_dom_api::element::set_attribute(
                     doc,
@@ -1353,6 +1491,31 @@ impl<B: RuntimeBridge> Guest<B> {
                 }
                 Some(Value::Undefined)
             }
+            "DOM.ParentNode.prepend" | "DOM.ParentNode.append" | "DOM.ParentNode.replaceChildren" => {
+                if name == "DOM.ParentNode.replaceChildren" {
+                    let existing = blitz_dom_api::node::child_nodes(doc, id).map_err(dom_error)?;
+                    for child in existing {
+                        blitz_dom_api::node::remove_child(doc, id, child).map_err(dom_error)?;
+                    }
+                }
+                let ref_id = if name == "DOM.ParentNode.prepend" {
+                    doc.get_node(id)
+                        .and_then(|node| node.children.first().copied())
+                } else {
+                    None
+                };
+                for value in args {
+                    let child = if let Some(child) = value.node_id() {
+                        child
+                    } else {
+                        blitz_dom_api::document::create_text_node(doc, &value.text())
+                            .map_err(dom_error)?
+                    };
+                    blitz_dom_api::node::insert_before(doc, id, child, ref_id)
+                        .map_err(dom_error)?;
+                }
+                Some(Value::Undefined)
+            }
             _ => None,
         };
         let _ = construct;
@@ -1449,3 +1612,4 @@ fn attributes_value(doc: &BaseDocument, id: NodeId) -> Value {
     }
     attrs
 }
+

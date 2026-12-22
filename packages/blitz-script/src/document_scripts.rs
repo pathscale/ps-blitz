@@ -1,9 +1,11 @@
 use blitz_dom::node::NodeFlags;
-use blitz_dom::{BaseDocument, LocalName};
+use blitz_dom::{BaseDocument, LocalName, NodeId};
 
 /// A script found in the parsed document, in tree order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DocumentScript {
+    /// The DOM node identifier for this `<script>` element.
+    pub node_id: NodeId,
     /// Inline source, or an empty string when the script has an external source.
     pub source: String,
     /// The value of the `src` attribute, when present.
@@ -70,7 +72,12 @@ pub(crate) fn document_scripts(doc: &BaseDocument) -> Vec<DocumentScript> {
                         node.write_text_content(&mut source);
                         source
                     };
-                    scripts.push(DocumentScript { source, src, kind });
+                    scripts.push(DocumentScript {
+                        node_id,
+                        source,
+                        src,
+                        kind,
+                    });
                 }
             }
         }

@@ -1,5 +1,6 @@
 use super::*;
 use blitz_traits::events::{BlitzPointerEvent, DomEvent, DomEventData, MouseEventButtons, UiEvent};
+use blitz_traits::keyboard_types::Modifiers;
 
 const MAX_EVENT_PATH: usize = 4096;
 const MAX_EVENT_CALLS: usize = 100_000;
@@ -16,7 +17,16 @@ impl<B: RuntimeBridge> Guest<B> {
         custom_prototype.as_object().unwrap().borrow_mut().prototype = Some(event_prototype);
         custom.put("prototype", custom_prototype);
         self.global.put("CustomEvent", custom);
-        for name in ["UIEvent", "MouseEvent", "KeyboardEvent"] {
+        for name in [
+            "UIEvent",
+            "MouseEvent",
+            "KeyboardEvent",
+            "PointerEvent",
+            "FocusEvent",
+            "InputEvent",
+            "WheelEvent",
+            "SubmitEvent",
+        ] {
             let constructor = Value::native(name);
             let prototype = Value::object(format!("{name}Prototype"));
             prototype.as_object().unwrap().borrow_mut().prototype =
@@ -161,7 +171,9 @@ impl<B: RuntimeBridge> Guest<B> {
                 let event_type = arg(0).text();
                 let callback = arg(1);
                 let options = arg(2);
-                if !event_type.is_empty() && is_callable(&callback) {
+                let event_listener = is_callable(&callback)
+                    || is_callable(&self.get_property(doc, &callback, "handleEvent")?);
+                if !event_type.is_empty() && event_listener {
                     let (capture, once) = listener_options(&options);
                     let mut listeners = listener_records(&this);
                     if name.ends_with("addEventListener") {
@@ -435,10 +447,21 @@ impl<B: RuntimeBridge> Guest<B> {
                     .collect();
                 current.put_hidden("__listeners", Value::array(retained));
             }
+            let (callee, receiver) = if is_callable(&callback) {
+                (callback.clone(), current.clone())
+            } else {
+                (
+                    self.get_property(doc, &callback, "handleEvent")?,
+                    callback.clone(),
+                )
+            };
+            if !is_callable(&callee) {
+                continue;
+            }
             match self.call(
                 doc,
-                callback.clone(),
-                current.clone(),
+                callee,
+                receiver,
                 vec![event.clone()],
                 false,
             ) {
@@ -472,7 +495,7 @@ impl<B: RuntimeBridge> Guest<B> {
         doc.handle_dom_event(&mut dom_event.clone(), |next| generated.push(next));
         for next in generated {
             let target = self.typed_node(doc, next.target);
-            let translated = event_from_dom(&next);
+            let translated = self.event_from_dom(doc, &next);
             self.dispatch_event(doc, target, translated)?;
         }
         Ok(())
@@ -560,21 +583,69 @@ impl<B: RuntimeBridge> Guest<B> {
 
     pub(super) fn drain_jobs(&mut self, doc: &mut BaseDocument, limit: usize) -> Result<bool> {
         let bound = limit.min(MAX_EVENT_CALLS);
+        let trace = std::env::var_os("CHUZZ_TRACE_WORKER").is_some();
+        let started_steps = self.steps;
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        let mut ran = 0usize;
         for _ in 0..bound {
-            let Some(job) = self.jobs.pop_front() else {
+            let job = if let Some(job) = self.microtasks.pop_front() {
+                job
+            } else if let Some(job) = self.jobs.pop_front() {
+                job
+            } else {
+                if trace {
+                    eprintln!("drain_jobs ran={ran} steps_delta={}", self.steps.saturating_sub(started_steps));
+                }
                 return Ok(false);
             };
+            if trace {
+                ran += 1;
+                let label = if job.callback.kind() == "Native" {
+                    job.callback.get("__native").text()
+                } else {
+                    let name = job.callback.get("name").text();
+                    let off = job
+                        .callback
+                        .as_object()
+                        .and_then(|o| o.borrow().function.clone())
+                        .and_then(|f| f.source_offset);
+                    match off {
+                        Some(o) => format!("{name}@{o}"),
+                        None => name,
+                    }
+                };
+                eprintln!("drain job#{} begin label={} steps={}", ran, label, self.steps.saturating_sub(started_steps));
+                if let Some(entry) = counts.iter_mut().find(|(l, _)| *l == label) {
+                    entry.1 += 1;
+                } else if counts.len() < 64 {
+                    counts.push((label, 1));
+                }
+            }
             match self.call(doc, job.callback, job.this, job.args, false) {
                 Ok(_) => {}
                 Err(error) => self.report_error(error),
             }
+            if trace {
+                eprintln!("drain job#{} end steps={}", ran, self.steps.saturating_sub(started_steps));
+            }
         }
-        Ok(!self.jobs.is_empty())
+        if trace {
+            counts.sort_by(|a, b| b.1.cmp(&a.1));
+            eprintln!(
+                "drain_jobs ran={ran} steps_delta={} top={:?}",
+                self.steps.saturating_sub(started_steps),
+                &counts[..counts.len().min(6)]
+            );
+        }
+        Ok(!self.microtasks.is_empty() || !self.jobs.is_empty())
     }
 }
 
 fn is_callable(value: &Value) -> bool {
-    matches!(value.kind().as_str(), "Function" | "Native")
+    matches!(
+        value.kind().as_str(),
+        "Function" | "Native" | "BoundFunction"
+    )
 }
 
 fn is_event_target(value: &Value) -> bool {
@@ -635,11 +706,245 @@ fn default_dom_event(target: NodeId, name: &str, event: &Value) -> Option<DomEve
     Some(DomEvent::new(target, data))
 }
 
-fn event_from_dom(event: &DomEvent) -> Value {
-    let value = new_event(event.name(), &Value::Undefined, false);
-    value.put("bubbles", Value::Bool(event.bubbles));
-    value.put("cancelable", Value::Bool(event.cancelable));
-    value
+impl<B: RuntimeBridge> Guest<B> {
+    pub(super) fn event_from_dom(&mut self, doc: &BaseDocument, event: &DomEvent) -> Value {
+        let value = new_event(event.name(), &Value::Undefined, false);
+        value.put("bubbles", Value::Bool(event.bubbles));
+        value.put("cancelable", Value::Bool(event.cancelable));
+        value.put("composed", Value::Bool(true));
+        value.put("isTrusted", Value::Bool(true));
+        value.put("detail", Value::number(event.detail as f64));
+        let interface = match &event.data {
+            DomEventData::PointerMove(_)
+            | DomEventData::PointerDown(_)
+            | DomEventData::PointerUp(_)
+            | DomEventData::PointerCancel(_)
+            | DomEventData::PointerEnter(_)
+            | DomEventData::PointerLeave(_)
+            | DomEventData::PointerOver(_)
+            | DomEventData::PointerOut(_)
+            | DomEventData::TouchStart(_)
+            | DomEventData::TouchMove(_)
+            | DomEventData::TouchEnd(_)
+            | DomEventData::TouchCancel(_) => "PointerEvent",
+            DomEventData::MouseMove(_)
+            | DomEventData::MouseDown(_)
+            | DomEventData::MouseUp(_)
+            | DomEventData::MouseEnter(_)
+            | DomEventData::MouseLeave(_)
+            | DomEventData::MouseOver(_)
+            | DomEventData::MouseOut(_)
+            | DomEventData::Click(_)
+            | DomEventData::ContextMenu(_)
+            | DomEventData::DoubleClick(_) => "MouseEvent",
+            DomEventData::Wheel(_) => "WheelEvent",
+            DomEventData::KeyPress(_) | DomEventData::KeyDown(_) | DomEventData::KeyUp(_) => {
+                "KeyboardEvent"
+            }
+            DomEventData::Focus(_)
+            | DomEventData::Blur(_)
+            | DomEventData::FocusIn(_)
+            | DomEventData::FocusOut(_) => "FocusEvent",
+            DomEventData::Input(_) => "InputEvent",
+            DomEventData::Submit(_) => "SubmitEvent",
+            _ => "Event",
+        };
+        let prototype_name = if self.global.get(interface).kind() == "Undefined" {
+            "Event"
+        } else {
+            interface
+        };
+        let prototype = self.global.get(prototype_name).get("prototype");
+        if prototype.kind() != "Undefined"
+            && let Some(object) = value.as_object()
+        {
+            object.borrow_mut().prototype = Some(prototype);
+        }
+        match &event.data {
+            DomEventData::PointerMove(pe)
+            | DomEventData::PointerDown(pe)
+            | DomEventData::PointerUp(pe)
+            | DomEventData::PointerCancel(pe)
+            | DomEventData::PointerEnter(pe)
+            | DomEventData::PointerLeave(pe)
+            | DomEventData::PointerOver(pe)
+            | DomEventData::PointerOut(pe)
+            | DomEventData::TouchStart(pe)
+            | DomEventData::TouchMove(pe)
+            | DomEventData::TouchEnd(pe)
+            | DomEventData::TouchCancel(pe)
+            | DomEventData::MouseMove(pe)
+            | DomEventData::MouseDown(pe)
+            | DomEventData::MouseUp(pe)
+            | DomEventData::MouseEnter(pe)
+            | DomEventData::MouseLeave(pe)
+            | DomEventData::MouseOver(pe)
+            | DomEventData::MouseOut(pe)
+            | DomEventData::Click(pe)
+            | DomEventData::ContextMenu(pe)
+            | DomEventData::DoubleClick(pe) => {
+                self.fill_pointer_event(doc, &value, pe, event.detail, event.related_target);
+            }
+            DomEventData::Wheel(we) => {
+                let coords = &we.coords;
+                value.put("clientX", Value::number(f64::from(coords.client_x)));
+                value.put("clientY", Value::number(f64::from(coords.client_y)));
+                value.put("pageX", Value::number(f64::from(coords.page_x)));
+                value.put("pageY", Value::number(f64::from(coords.page_y)));
+                value.put("screenX", Value::number(f64::from(coords.screen_x)));
+                value.put("screenY", Value::number(f64::from(coords.screen_y)));
+                let (dx, dy, mode) = match we.delta {
+                    blitz_traits::events::BlitzWheelDelta::Lines(dx, dy) => (dx, dy, 1.0),
+                    blitz_traits::events::BlitzWheelDelta::Pixels(dx, dy) => (dx, dy, 0.0),
+                };
+                value.put("deltaX", Value::number(dx));
+                value.put("deltaY", Value::number(dy));
+                value.put("deltaZ", Value::number(0.0));
+                value.put("deltaMode", Value::number(mode));
+                value.put("buttons", Value::number(we.buttons.bits() as f64));
+                value.put("ctrlKey", Value::Bool(we.mods.contains(Modifiers::CONTROL)));
+                value.put("shiftKey", Value::Bool(we.mods.contains(Modifiers::SHIFT)));
+                value.put("altKey", Value::Bool(we.mods.contains(Modifiers::ALT)));
+                value.put(
+                    "metaKey",
+                    Value::Bool(
+                        we.mods.contains(Modifiers::META) || we.mods.contains(Modifiers::SUPER),
+                    ),
+                );
+                value.put("view", self.global.clone());
+            }
+            DomEventData::KeyPress(ke) | DomEventData::KeyDown(ke) | DomEventData::KeyUp(ke) => {
+                value.put("key", Value::string(&ke.key.to_string()));
+                value.put("code", Value::string(&ke.code.to_string()));
+                value.put("location", Value::number(keyboard_location(ke.location)));
+                value.put("repeat", Value::Bool(ke.is_auto_repeating));
+                value.put("isComposing", Value::Bool(ke.is_composing));
+                value.put("ctrlKey", Value::Bool(ke.modifiers.contains(Modifiers::CONTROL)));
+                value.put("shiftKey", Value::Bool(ke.modifiers.contains(Modifiers::SHIFT)));
+                value.put("altKey", Value::Bool(ke.modifiers.contains(Modifiers::ALT)));
+                value.put(
+                    "metaKey",
+                    Value::Bool(
+                        ke.modifiers.contains(Modifiers::META)
+                            || ke.modifiers.contains(Modifiers::SUPER),
+                    ),
+                );
+                value.put("view", self.global.clone());
+                if let Some(text) = &ke.text {
+                    value.put("data", Value::string(text));
+                }
+            }
+            DomEventData::Input(input) => {
+                value.put("data", Value::string(&input.value));
+                value.put("value", Value::string(&input.value));
+            }
+            DomEventData::Change(input) => {
+                value.put("value", Value::string(&input.value));
+            }
+            DomEventData::Focus(fe)
+            | DomEventData::Blur(fe)
+            | DomEventData::FocusIn(fe)
+            | DomEventData::FocusOut(fe) => {
+                let related = fe.related_target.or(event.related_target);
+                let related_value = related
+                    .map(|id| self.typed_node(doc, id))
+                    .unwrap_or(Value::Null);
+                value.put("relatedTarget", related_value);
+                value.put("view", self.global.clone());
+            }
+            DomEventData::Submit(se) => {
+                let form = blitz_dom::NodeId::from_u64(se.form);
+                let submitter = blitz_dom::NodeId::from_u64(se.submitter);
+                let form_value = if doc.get_node(form).is_some() {
+                    self.typed_node(doc, form)
+                } else {
+                    Value::Null
+                };
+                let submitter_value = if doc.get_node(submitter).is_some() {
+                    self.typed_node(doc, submitter)
+                } else {
+                    Value::Null
+                };
+                value.put("form", form_value);
+                value.put("submitter", submitter_value);
+            }
+            DomEventData::Scroll(se) => {
+                value.put("scrollTop", Value::number(se.scroll_top));
+                value.put("scrollLeft", Value::number(se.scroll_left));
+                value.put("scrollWidth", Value::number(f64::from(se.scroll_width)));
+                value.put("scrollHeight", Value::number(f64::from(se.scroll_height)));
+                value.put("clientWidth", Value::number(f64::from(se.client_width)));
+                value.put("clientHeight", Value::number(f64::from(se.client_height)));
+            }
+            _ => {}
+        }
+        value
+    }
+
+    fn fill_pointer_event(
+        &mut self,
+        doc: &BaseDocument,
+        value: &Value,
+        pe: &BlitzPointerEvent,
+        detail: i32,
+        related: Option<NodeId>,
+    ) {
+        let coords = &pe.coords;
+        value.put("clientX", Value::number(f64::from(coords.client_x)));
+        value.put("clientY", Value::number(f64::from(coords.client_y)));
+        value.put("pageX", Value::number(f64::from(coords.page_x)));
+        value.put("pageY", Value::number(f64::from(coords.page_y)));
+        value.put("screenX", Value::number(f64::from(coords.screen_x)));
+        value.put("screenY", Value::number(f64::from(coords.screen_y)));
+        value.put("offsetX", Value::number(f64::from(pe.element.x)));
+        value.put("offsetY", Value::number(f64::from(pe.element.y)));
+        value.put("x", Value::number(f64::from(coords.client_x)));
+        value.put("y", Value::number(f64::from(coords.client_y)));
+        value.put("button", Value::number(pe.button as i32 as f64));
+        value.put("buttons", Value::number(pe.buttons.bits() as f64));
+        value.put("detail", Value::number(detail as f64));
+        value.put("which", Value::number(pe.button as i32 as f64 + 1.0));
+        value.put("ctrlKey", Value::Bool(pe.mods.contains(Modifiers::CONTROL)));
+        value.put("shiftKey", Value::Bool(pe.mods.contains(Modifiers::SHIFT)));
+        value.put("altKey", Value::Bool(pe.mods.contains(Modifiers::ALT)));
+        value.put(
+            "metaKey",
+            Value::Bool(pe.mods.contains(Modifiers::META) || pe.mods.contains(Modifiers::SUPER)),
+        );
+        let (pointer_id, pointer_type) = match pe.id {
+            blitz_traits::events::BlitzPointerId::Mouse => (1.0, "mouse"),
+            blitz_traits::events::BlitzPointerId::Pen => (2.0, "pen"),
+            blitz_traits::events::BlitzPointerId::Finger(n) => (n as f64 + 3.0, "touch"),
+        };
+        value.put("pointerId", Value::number(pointer_id));
+        value.put("pointerType", Value::string(pointer_type));
+        value.put("isPrimary", Value::Bool(pe.is_primary));
+        value.put("width", Value::number(1.0));
+        value.put("height", Value::number(1.0));
+        value.put("pressure", Value::number(pe.details.pressure));
+        value.put(
+            "tangentialPressure",
+            Value::number(f64::from(pe.details.tangential_pressure)),
+        );
+        value.put("tiltX", Value::number(f64::from(pe.details.tilt_x)));
+        value.put("tiltY", Value::number(f64::from(pe.details.tilt_y)));
+        value.put("twist", Value::number(f64::from(pe.details.twist)));
+        value.put("view", self.global.clone());
+        let related_value = related
+            .map(|id| self.typed_node(doc, id))
+            .unwrap_or(Value::Null);
+        value.put("relatedTarget", related_value);
+    }
+}
+
+fn keyboard_location(location: blitz_traits::keyboard_types::Location) -> f64 {
+    match location {
+        blitz_traits::keyboard_types::Location::Standard => 0.0,
+        blitz_traits::keyboard_types::Location::Left => 1.0,
+        blitz_traits::keyboard_types::Location::Right => 2.0,
+        blitz_traits::keyboard_types::Location::Numpad => 3.0,
+        _ => 0.0,
+    }
 }
 
 struct NativeEventHandler<'a, B: RuntimeBridge>(&'a mut Guest<B>);
@@ -653,7 +958,7 @@ impl<B: RuntimeBridge> blitz_dom::EventHandler for NativeEventHandler<'_, B> {
     ) {
         let mut document = document.inner_mut();
         let target = self.0.typed_node(&document, event.target);
-        let value = event_from_dom(event);
+        let value = self.0.event_from_dom(&document, event);
         value.put_hidden("\0native_default", Value::Bool(true));
         match self.0.dispatch_event(&mut document, target, value) {
             Ok(false) => state.prevent_default(),

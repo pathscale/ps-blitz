@@ -132,6 +132,32 @@ pub fn query_selector_all(doc: &BaseDocument, selector: &str) -> Result<Vec<Node
         .map_err(|_| DomError::InvalidSelector(selector.to_owned()))
 }
 
+/// `element.querySelector(selector)`: descendants of `root`.
+///
+/// Works on detached subtrees as well as attached ones, since the scope is
+/// the node's own tree.
+pub fn query_selector_in(
+    doc: &BaseDocument,
+    root: NodeId,
+    selector: &str,
+) -> Result<Option<NodeId>> {
+    doc.query_selector_in(root, selector)
+        .map_err(|_| DomError::InvalidSelector(selector.to_owned()))
+}
+
+/// `element.querySelectorAll(selector)`: descendants of `root`, in tree order.
+///
+/// Works on detached subtrees as well as attached ones.
+pub fn query_selector_all_in(
+    doc: &BaseDocument,
+    root: NodeId,
+    selector: &str,
+) -> Result<Vec<NodeId>> {
+    doc.query_selector_all_in(root, selector)
+        .map(|matches| matches.into_iter().collect())
+        .map_err(|_| DomError::InvalidSelector(selector.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

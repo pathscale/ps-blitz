@@ -357,6 +357,119 @@ impl<B: RuntimeBridge> Guest<B> {
         Ok(())
     }
 
+    /// `window.postMessage(message, targetOrigin, transfer)` for the page's
+    /// own realm: ordinary frames and the same-window target queue a
+    /// `message` event on the global object with copied data and transferred
+    /// ports. Uses the same structured clone + transfer list code as
+    /// `MessagePort.postMessage`.
+    pub(super) fn post_window_message(
+        &mut self,
+        doc: &mut BaseDocument,
+        data: &Value,
+        options: &Value,
+    ) -> Result<()> {
+        if self.message_clone_depth >= MAX_MESSAGE_NESTING {
+            return Err(self.data_clone_error("message nesting limit exceeded"));
+        }
+        self.message_clone_depth += 1;
+        let result = self.serialize_window_message(doc, data, options);
+        self.message_clone_depth -= 1;
+        result
+    }
+
+    fn serialize_window_message(
+        &mut self,
+        doc: &mut BaseDocument,
+        data: &Value,
+        options: &Value,
+    ) -> Result<()> {
+        let transfer_list = self.message_transfer_list(doc, options)?;
+        let mut snapshot = MessageClone {
+            seen: HashMap::new(),
+            pending: PendingSnapshot {
+                total: self.pending_message_bytes.clone(),
+                bytes: 0,
+                objects: Vec::new(),
+            },
+        };
+        snapshot.charge(std::mem::size_of::<PortMessage>())?;
+        let mut transfers = Vec::with_capacity(transfer_list.len());
+        for value in transfer_list {
+            self.tick()?;
+            let object = value.as_object().ok_or_else(|| {
+                Error::type_error("MessagePort transfer list entries must be objects")
+            })?;
+            let id = Rc::as_ptr(&object);
+            if object
+                .borrow()
+                .realm
+                .is_some_and(|realm| realm != self.scope_id)
+            {
+                return Err(self.data_clone_error("transferable belongs to another realm"));
+            }
+            if snapshot.seen.contains_key(&id) {
+                return Err(self.data_clone_error("duplicate transferable in transfer list"));
+            }
+
+            snapshot.charge(std::mem::size_of::<Object>())?;
+            let (copy, transfer) = if let Some(buffer) = ArrayBuffer::of(&value) {
+                if buffer.len().is_none() {
+                    return Err(self.data_clone_error("transferable is detached"));
+                }
+                let copy = ArrayBuffer::new_value(None);
+                let target = ArrayBuffer::of(&copy).unwrap();
+                (copy, Transfer::Buffer(buffer, target))
+            } else if port_state(&value).is_some() {
+                let copy = Value::object("MessagePort");
+                (copy.clone(), Transfer::Port(value.clone(), copy))
+            } else {
+                return Err(self.data_clone_error("object is not transferable"));
+            };
+            snapshot.seen.insert(id, (value, copy));
+            transfers.push(transfer);
+        }
+        let data = self.clone_message_value(doc, data, &mut snapshot, 0)?;
+        for transfer in &transfers {
+            match transfer {
+                Transfer::Buffer(buffer, _) => {
+                    let length = buffer
+                        .len()
+                        .ok_or_else(|| self.data_clone_error("transferable is detached"))?;
+                    snapshot.charge(length)?;
+                }
+                Transfer::Port(from, _) if port_state(from).is_none() => {
+                    return Err(self.data_clone_error("transferable is detached"));
+                }
+                Transfer::Port(..) => {}
+            }
+        }
+        let mut ports = Vec::new();
+        for transfer in transfers {
+            match transfer {
+                Transfer::Buffer(from, to) => from.transfer_to(&to),
+                Transfer::Port(from, to) => {
+                    let state = port_state(&from).unwrap();
+                    from.as_object().unwrap().borrow_mut().payload = None;
+                    attach_port(&to, &state);
+                    let peer = state.borrow().peer.as_ref().and_then(port_state);
+                    if let Some(peer) = peer {
+                        peer.borrow_mut().peer = Some(to.clone());
+                    }
+                    ports.push(to);
+                }
+            }
+        }
+        let ports = Value::array(ports);
+        ports.as_object().unwrap().borrow_mut().frozen = true;
+        self.queue(
+            Value::native("Guest.deliverWindowMessage"),
+            self.global.clone(),
+            vec![data, ports],
+        );
+        snapshot.pending.publish();
+        Ok(())
+    }
+
     fn message_transfer_list(
         &mut self,
         doc: &mut BaseDocument,
@@ -483,7 +596,9 @@ impl<B: RuntimeBridge> Guest<B> {
                     Value::object(&kind)
                 }
                 ("Blob", Some(bytes)) if bytes.is::<BlobBytes>() => Value::object(&kind),
-                ("RegExp", Some(regex)) if regex.is::<regex::Regex>() => Value::object(&kind),
+                ("RegExp", Some(regex)) if regex.is::<super::regexp::CompiledPattern>() => {
+                    Value::object(&kind)
+                }
                 _ => return Err(self.data_clone_error("object cannot be cloned")),
             }
         };
@@ -635,9 +750,9 @@ impl<B: RuntimeBridge> Guest<B> {
                 let regex = payload
                     .as_deref()
                     .unwrap()
-                    .downcast_ref::<regex::Regex>()
+                    .downcast_ref::<super::regexp::CompiledPattern>()
                     .unwrap();
-                copy.put("source", Value::string(regex.as_str()));
+                copy.put("source", Value::string(&regex.source));
                 if let Value::String(flags) = value.get("flags") {
                     copy.put("flags", Value::String(flags));
                 }

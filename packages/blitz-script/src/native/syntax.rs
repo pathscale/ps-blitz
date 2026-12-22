@@ -135,8 +135,9 @@ pub enum Stmt {
         finally: Option<Box<Stmt>>,
     },
     Switch(Expr, Vec<(Option<Expr>, Vec<Stmt>)>),
-    Break,
-    Continue,
+    Labeled(String, Box<Stmt>),
+    Break(Option<String>),
+    Continue(Option<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -618,11 +619,23 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_punct(&mut self) -> Result<String, String> {
-        const PUNCT: [&str; 33] = [
+        const PUNCT: [&str; 32] = [
             ">>>=", "**=", "&&=", "||=", "??=", "<<=", ">>=", "===", "!==", ">>>", "...", "=>",
             "==", "!=", "<=", ">=", "++", "--", "&&", "||", "??", "**", "+=", "-=", "*=", "/=",
-            "%=", "&=", "|=", "^=", "<<", ">>", "?.",
+            "%=", "&=", "|=", "^=", "<<", ">>",
         ];
+        // `?.` is optional chaining only when not followed by a decimal digit:
+        // `b === void 0 ? .2 : b` is a ternary whose branch is `.2`.
+        if self.starts("?.")
+            && !self
+                .source
+                .get(self.pos + 2..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|ch| ch.is_ascii_digit())
+        {
+            self.pos += 2;
+            return Ok("?.".to_owned());
+        }
         for punct in PUNCT {
             if self.starts(punct) {
                 self.pos += punct.len();
@@ -878,12 +891,26 @@ impl<'a> Parser<'a> {
             return self.switch_statement();
         }
         if self.eat_ident("break") {
+            let label = if !self.line_break_before()
+                && matches!(&self.current().kind, Kind::Ident(_))
+            {
+                Some(self.expect_identifier_name()?)
+            } else {
+                None
+            };
             self.semicolon()?;
-            return Ok(Stmt::Break);
+            return Ok(Stmt::Break(label));
         }
         if self.eat_ident("continue") {
+            let label = if !self.line_break_before()
+                && matches!(&self.current().kind, Kind::Ident(_))
+            {
+                Some(self.expect_identifier_name()?)
+            } else {
+                None
+            };
             self.semicolon()?;
-            return Ok(Stmt::Continue);
+            return Ok(Stmt::Continue(label));
         }
         if self.eat_ident("debugger") {
             self.semicolon()?;
@@ -894,6 +921,12 @@ impl<'a> Parser<'a> {
         }
         if self.eat_ident("export") {
             return self.export_statement();
+        }
+        if matches!(&self.current().kind, Kind::Ident(_)) && self.peek_n_punct(1, ":") {
+            let label = self.expect_identifier_name()?;
+            self.expect_punct(":")?;
+            let body = Box::new(self.statement()?);
+            return Ok(Stmt::Labeled(label, body));
         }
         let expr = self.expression()?;
         self.semicolon()?;
