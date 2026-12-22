@@ -8,16 +8,14 @@
 //! Two hand-written fixtures failed to reproduce it and both passed, which
 //! showed only that the fixtures were wrong. A bubble's width comes from a
 //! chain of flex items, percentage caps and `min-width` rules that nobody
-//! reconstructs from memory. So this test uses the real thing: the markup is
-//! rendered by the application's own components (see
-//! `TranscriptMarkup.test.tsx`, which writes `fixtures/transcript.html`), from
-//! a thread taken out of the owner's store with every letter and digit replaced
-//! and every word length, line break and message length kept, and the
-//! stylesheet is the one the application ships.
+//! reconstructs from memory. So `fixtures/transcript.html` keeps the element
+//! tree and class lists the application's own components render, filled with
+//! generated placeholder text of comparable length, and the stylesheet is the
+//! one the application ships.
 //!
-//! Regenerate the fixture with:
-//!   cd agencyzero/apps/gui/frontend
-//!   npx vitest run src/features/project/TranscriptMarkup.test.tsx
+//! When the application's markup changes, update the structure here and keep
+//! the text generated. Do not copy a stored thread into the fixture, scrambled
+//! or not.
 
 //! # macOS only
 //!
