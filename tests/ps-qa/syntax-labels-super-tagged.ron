@@ -1,0 +1,12 @@
+[
+    (
+        id: "syntax-labels-super-tagged",
+        group: "syntax-labels-super-tagged",
+        what: "labeled control flow, super properties, tagged templates and new.target work",
+        open: None,
+        hover: None,
+        click: None,
+        subject: "heading:Syntax checks passed",
+        expect: Present,
+    ),
+]

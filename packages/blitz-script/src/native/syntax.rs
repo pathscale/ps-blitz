@@ -1,5 +1,7 @@
+use std::cell::OnceCell;
 use std::char;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOKENS: usize = 1_000_000;
@@ -54,6 +56,7 @@ pub struct ClassMethod {
 pub enum ObjectEntry {
     Property(String, Expr),
     Computed(Expr, Expr),
+    ComputedMethod(Expr, FunctionExpr),
     Spread(Expr),
     Method(String, FunctionExpr),
     Getter(String, FunctionExpr),
@@ -64,6 +67,20 @@ pub enum ObjectEntry {
 pub enum TemplatePart {
     Text(Vec<u16>),
     Expression(Expr),
+}
+
+pub struct TemplateSite {
+    pub cooked: Vec<Vec<u16>>,
+    pub raw: Vec<Vec<u16>>,
+    pub cached: OnceCell<super::Value>,
+}
+
+impl std::fmt::Debug for TemplateSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TemplateSite")
+            .field("raw", &self.raw)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +110,8 @@ pub enum Expr {
     Await(Box<Expr>),
     Spread(Box<Expr>),
     Template(Vec<TemplatePart>),
+    TemplateObject(Rc<TemplateSite>),
+    NewTarget,
     Chain(Box<Expr>, Vec<ChainPart>),
 }
 
@@ -135,13 +154,14 @@ pub enum Stmt {
         finally: Option<Box<Stmt>>,
     },
     Switch(Expr, Vec<(Option<Expr>, Vec<Stmt>)>),
-    Break,
-    Continue,
+    Label(Vec<String>, Box<Stmt>),
+    Break(Option<String>),
+    Continue(Option<String>),
 }
 
 #[derive(Clone, Debug)]
 enum TemplateLex {
-    Text(Vec<u16>),
+    Text(Vec<u16>, Vec<u16>),
     Expr(String, usize),
 }
 
@@ -538,6 +558,7 @@ impl<'a> Lexer<'a> {
     fn read_template(&mut self) -> Result<Vec<TemplateLex>, String> {
         let start = self.pos;
         self.bump();
+        let mut raw_start = self.pos;
         let mut parts = Vec::new();
         let mut text = Vec::new();
         loop {
@@ -546,9 +567,8 @@ impl<'a> Lexer<'a> {
             };
             match ch {
                 '`' => {
-                    if !text.is_empty() || parts.is_empty() {
-                        parts.push(TemplateLex::Text(text));
-                    }
+                    let raw = template_raw(&self.source[raw_start..self.pos - 1]);
+                    parts.push(TemplateLex::Text(text, raw));
                     return Ok(parts);
                 }
                 '\\' => {
@@ -559,6 +579,12 @@ impl<'a> Lexer<'a> {
                         'n' => text.push(10),
                         'r' => text.push(13),
                         't' => text.push(9),
+                        'b' => text.push(8),
+                        'f' => text.push(12),
+                        'v' => text.push(11),
+                        '0' => text.push(0),
+                        'x' => text.push(self.read_hex(2, self.pos - 2)? as u16),
+                        '\u{2028}' | '\u{2029}' => {}
                         '`' => text.push(96),
                         '$' => text.push(36),
                         '\\' => text.push(92),
@@ -599,10 +625,9 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 '$' if self.peek() == Some('{') => {
+                    let raw = template_raw(&self.source[raw_start..self.pos - 1]);
                     self.bump();
-                    if !text.is_empty() || parts.is_empty() {
-                        parts.push(TemplateLex::Text(std::mem::take(&mut text)));
-                    }
+                    parts.push(TemplateLex::Text(std::mem::take(&mut text), raw));
                     let expr_start = self.pos;
                     let (expr_end, after) = find_template_expr(self.source, expr_start)
                         .ok_or_else(|| {
@@ -611,6 +636,13 @@ impl<'a> Lexer<'a> {
                     let expr = self.source[expr_start..expr_end].to_owned();
                     parts.push(TemplateLex::Expr(expr, expr_start));
                     self.pos = after;
+                    raw_start = after;
+                }
+                '\r' => {
+                    if self.peek() == Some('\n') {
+                        self.bump();
+                    }
+                    text.push(10);
                 }
                 other => text.extend(other.encode_utf16(&mut [0; 2]).iter().copied()),
             }
@@ -642,6 +674,14 @@ impl<'a> Lexer<'a> {
     fn error(&self, at: usize, message: &str) -> String {
         located_error(self.source, at, message)
     }
+}
+
+fn template_raw(source: &str) -> Vec<u16> {
+    source
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .encode_utf16()
+        .collect()
 }
 
 fn find_template_expr(source: &str, start: usize) -> Option<(usize, usize)> {
@@ -731,6 +771,8 @@ struct Parser<'a> {
     pos: usize,
     nesting: usize,
     function_depth: usize,
+    new_target_depth: usize,
+    labels: Vec<(String, bool, usize)>,
     allow_in: bool,
     /// Token offsets of `(` already rejected as arrow parameters, so nested
     /// defaults cannot make the speculative parse repeat exponentially.
@@ -745,6 +787,8 @@ impl<'a> Parser<'a> {
             pos: 0,
             nesting: 0,
             function_depth: 0,
+            new_target_depth: 0,
+            labels: Vec::new(),
             allow_in: true,
             rejected_arrow_params: HashSet::new(),
         })
@@ -763,6 +807,30 @@ impl<'a> Parser<'a> {
     }
 
     fn statement(&mut self) -> Result<Stmt, String> {
+        if self.is_identifier_name() && self.peek_n_punct(1, ":") {
+            let first = self.labels.len();
+            let mut names = Vec::new();
+            while self.is_identifier_name() && self.peek_n_punct(1, ":") {
+                let name = self.expect_identifier_name()?;
+                self.expect_punct(":")?;
+                if self.labels.iter().any(|(label, _, depth)| {
+                    *depth == self.function_depth && label == &name
+                }) {
+                    return Err(self.error_previous("duplicate statement label"));
+                }
+                self.labels.push((name.clone(), false, self.function_depth));
+                names.push(name);
+            }
+            let iteration = self.is_ident("for")
+                || self.is_ident("while")
+                || self.is_ident("do");
+            for (_, target, _) in &mut self.labels[first..] {
+                *target = iteration;
+            }
+            let body = self.statement();
+            self.labels.truncate(first);
+            return Ok(Stmt::Label(names, Box::new(body?)));
+        }
         if self.eat_punct(";") {
             return Ok(Stmt::Empty);
         }
@@ -877,13 +945,31 @@ impl<'a> Parser<'a> {
         if self.eat_ident("switch") {
             return self.switch_statement();
         }
-        if self.eat_ident("break") {
+        if self.is_ident("break") || self.is_ident("continue") {
+            let continuing = self.is_ident("continue");
+            self.bump();
+            let label = if !self.line_break_before() && self.is_identifier_name() {
+                let name = self.expect_identifier_name()?;
+                let target = self.labels.iter().rev().find(|(label, _, depth)| {
+                    *depth == self.function_depth && label == &name
+                });
+                match target {
+                    None => return Err(self.error_previous("unknown statement label")),
+                    Some((_, false, _)) if continuing => {
+                        return Err(self.error_previous("continue target is not a loop"));
+                    }
+                    _ => {}
+                }
+                Some(name)
+            } else {
+                None
+            };
             self.semicolon()?;
-            return Ok(Stmt::Break);
-        }
-        if self.eat_ident("continue") {
-            self.semicolon()?;
-            return Ok(Stmt::Continue);
+            return Ok(if continuing {
+                Stmt::Continue(label)
+            } else {
+                Stmt::Break(label)
+            });
         }
         if self.eat_ident("debugger") {
             self.semicolon()?;
@@ -1050,13 +1136,18 @@ impl<'a> Parser<'a> {
 
     fn function_tail(&mut self, name: Option<String>, arrow: bool) -> Result<FunctionExpr, String> {
         let source_offset = Some(self.current().at);
-        let params = self.parameters()?;
         self.function_depth += 1;
-        let body = match self.block()? {
+        self.new_target_depth += usize::from(!arrow);
+        let parsed = self.parameters().and_then(|params| {
+            self.block().map(|body| (params, body))
+        });
+        self.new_target_depth -= usize::from(!arrow);
+        self.function_depth -= 1;
+        let (params, block) = parsed?;
+        let body = match block {
             Stmt::Block(stmts) => stmts,
             _ => Vec::new(),
         };
-        self.function_depth -= 1;
         Ok(FunctionExpr {
             params,
             body,
@@ -1366,6 +1457,13 @@ impl<'a> Parser<'a> {
 
     fn left_hand_side(&mut self) -> Result<Expr, String> {
         if self.eat_ident("new") {
+            if self.eat_punct(".") {
+                self.expect_ident("target")?;
+                if self.new_target_depth == 0 {
+                    return Err(self.error_previous("new.target outside a function"));
+                }
+                return self.postfix(Expr::NewTarget);
+            }
             let mut callee = self.primary()?;
             loop {
                 if self.eat_punct(".") {
@@ -1378,6 +1476,9 @@ impl<'a> Parser<'a> {
                     let key = self.expression()?;
                     self.expect_punct("]")?;
                     callee = Expr::Member(Box::new(callee), Box::new(key));
+                } else if matches!(&self.current().kind, Kind::Template(_)) {
+                    let args = self.tagged_arguments()?;
+                    callee = Expr::Call(Box::new(callee), args);
                 } else {
                     break;
                 }
@@ -1414,6 +1515,11 @@ impl<'a> Parser<'a> {
             } else if self.is_punct("(") {
                 let args = self.arguments()?;
                 parts.push(ChainPart::Call(args, false));
+            } else if matches!(&self.current().kind, Kind::Template(_)) {
+                if optional {
+                    return Err(self.error_here("optional chain cannot be a template tag"));
+                }
+                parts.push(ChainPart::Call(self.tagged_arguments()?, false));
             } else if self.eat_punct("?.") {
                 optional = true;
                 if self.eat_punct("[") {
@@ -1533,14 +1639,50 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn tagged_arguments(&mut self) -> Result<Vec<Expr>, String> {
+        let token = self.bump().clone();
+        let Kind::Template(parts) = token.kind else {
+            return Err(self.error_previous("expected template literal"));
+        };
+        let raw = parts
+            .iter()
+            .filter_map(|part| match part {
+                TemplateLex::Text(_, raw) => Some(raw.clone()),
+                TemplateLex::Expr(_, _) => None,
+            })
+            .collect();
+        let Expr::Template(parts) = self.template_expr(parts, token.at)? else {
+            return Err(self.error_previous("expected template literal"));
+        };
+        let mut cooked = Vec::new();
+        let mut substitutions = Vec::new();
+        for part in parts {
+            match part {
+                TemplatePart::Text(text) => cooked.push(text),
+                TemplatePart::Expression(expr) => substitutions.push(expr),
+            }
+        }
+        let site = TemplateSite {
+            cooked,
+            raw,
+            cached: OnceCell::new(),
+        };
+        let mut args = Vec::with_capacity(substitutions.len() + 1);
+        args.push(Expr::TemplateObject(Rc::new(site)));
+        args.extend(substitutions);
+        Ok(args)
+    }
+
     fn template_expr(&mut self, parts: Vec<TemplateLex>, at: usize) -> Result<Expr, String> {
         let mut parsed = Vec::new();
         for part in parts {
             match part {
-                TemplateLex::Text(text) => parsed.push(TemplatePart::Text(text)),
+                TemplateLex::Text(text, _) => parsed.push(TemplatePart::Text(text)),
                 TemplateLex::Expr(source, offset) => {
                     let mut sub = Parser::new(&source)
                         .map_err(|e| format!("{e} in template at {}", self.location(offset)))?;
+                    sub.new_target_depth = self.new_target_depth;
+                    sub.function_depth = self.function_depth;
                     let expr = sub
                         .expression()
                         .map_err(|e| format!("{e} in template at {}", self.location(offset)))?;
@@ -1618,7 +1760,7 @@ impl<'a> Parser<'a> {
                     } else if self.is_punct("(") {
                         let mut fun = self.method_function(None)?;
                         fun.asynchronous = asynchronous;
-                        entries.push(ObjectEntry::Computed(key, Expr::Function(fun)));
+                        entries.push(ObjectEntry::ComputedMethod(key, fun));
                     } else {
                         return Err(self.error_here("invalid computed object property"));
                     }

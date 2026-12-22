@@ -74,11 +74,15 @@ fn class_fields(metadata: &Value) -> Vec<(String, Option<Expr>)> {
 enum Flow {
     Normal,
     Return(Value),
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
 }
 
 type ExecResult = Result<Flow>;
+
+fn is_super(expr: &Expr) -> bool {
+    matches!(expr, Expr::Ident(name) if name == "super")
+}
 
 impl<B: RuntimeBridge> Guest<B> {
     fn error_value(&self, error: &Error) -> Value {
@@ -109,14 +113,14 @@ impl<B: RuntimeBridge> Guest<B> {
             match self.exec_statements(doc, prefix, &env)? {
                 Flow::Normal => return self.eval_expr(doc, last, &env),
                 Flow::Return(value) => return Ok(value),
-                Flow::Break | Flow::Continue => {
+                Flow::Break(_) | Flow::Continue(_) => {
                     return Err(Error::syntax("control statement escaped the program"));
                 }
             }
         }
         match self.exec_statements(doc, &program, &env)? {
             Flow::Return(value) => Ok(value),
-            Flow::Normal | Flow::Break | Flow::Continue => Ok(Value::Undefined),
+            Flow::Normal | Flow::Break(_) | Flow::Continue(_) => Ok(Value::Undefined),
         }
     }
 
@@ -129,6 +133,23 @@ impl<B: RuntimeBridge> Guest<B> {
         args: Vec<Value>,
         construct: bool,
     ) -> Result<Value> {
+        let new_target = if construct {
+            Self::lookup(&function.env, "\0self").unwrap_or(Value::Undefined)
+        } else {
+            Value::Undefined
+        };
+        self.call_with_target(doc, function, this, args, construct, new_target)
+    }
+
+    fn call_with_target(
+        &mut self,
+        doc: &mut BaseDocument,
+        function: Rc<Function>,
+        this: Value,
+        args: Vec<Value>,
+        construct: bool,
+        new_target: Value,
+    ) -> Result<Value> {
         if function.asynchronous && construct {
             return Err(Error::type_error("async functions are not constructors"));
         }
@@ -140,7 +161,8 @@ impl<B: RuntimeBridge> Guest<B> {
             ))
         } else {
             self.depth += 1;
-            let result = self.call_function_inner(doc, function, this, args, construct);
+            let result =
+                self.call_function_inner(doc, function, this, args, construct, new_target);
             self.depth -= 1;
             result
         };
@@ -165,6 +187,7 @@ impl<B: RuntimeBridge> Guest<B> {
         this: Value,
         args: Vec<Value>,
         construct: bool,
+        new_target: Value,
     ) -> Result<Value> {
         let derived_constructor = construct
             && function
@@ -180,9 +203,7 @@ impl<B: RuntimeBridge> Guest<B> {
             function.this.clone()
         } else if construct {
             let instance = Value::object("Object");
-            let prototype = Self::lookup(&function.env, "\0self")
-                .map(|constructor| constructor.get("prototype"))
-                .unwrap_or(Value::Undefined);
+            let prototype = new_target.get("prototype");
             if let Some(object) = instance.as_object() {
                 if matches!(prototype, Value::Object(_)) {
                     object.borrow_mut().prototype = Some(prototype);
@@ -203,6 +224,7 @@ impl<B: RuntimeBridge> Guest<B> {
                 .insert("\0derived_constructor_call".into(), Value::Bool(true));
         }
         if !function.arrow {
+            self.declare(&env, "\0new_target", new_target);
             let arguments = Value::object("Arguments");
             if let Some(object) = arguments.as_object() {
                 let mut object = object.borrow_mut();
@@ -260,7 +282,7 @@ impl<B: RuntimeBridge> Guest<B> {
         self.hoist(doc, &function.body, &env)?;
         let returned = match self.exec_statements(doc, &function.body, &env)? {
             Flow::Return(value) => value,
-            Flow::Normal | Flow::Break | Flow::Continue => Value::Undefined,
+            Flow::Normal | Flow::Break(_) | Flow::Continue(_) => Value::Undefined,
         };
         if !construct {
             return Ok(returned);
@@ -441,6 +463,9 @@ impl<B: RuntimeBridge> Guest<B> {
                     for (pattern, _) in declarations {
                         self.declare_pattern_names(pattern, env);
                     }
+                }
+                Stmt::Label(_, body) => {
+                    self.hoist_vars(std::slice::from_ref(body), env)?;
                 }
                 Stmt::Block(body) => self.hoist_vars(body, env)?,
                 Stmt::If(_, yes, no) => {
@@ -700,6 +725,81 @@ impl<B: RuntimeBridge> Guest<B> {
         object
     }
 
+    fn make_method(&self, function: &FunctionExpr, env: &Env, home: &Value) -> Value {
+        let closure = Environment::new(Some(Rc::clone(env)));
+        self.declare(&closure, "\0home", home.clone());
+        self.make_function(function.clone(), closure)
+    }
+
+    fn super_reference(env: &Env) -> Result<(Value, Value)> {
+        let home = Self::lookup(env, "\0home")
+            .ok_or_else(|| Error::syntax("super has no home object"))?;
+        let base = home
+            .as_object()
+            .and_then(|object| object.borrow().prototype.clone())
+            .unwrap_or(Value::Null);
+        let receiver = Self::lookup(env, "this").unwrap_or(Value::Undefined);
+        if matches!(receiver, Value::Undefined) {
+            return Err(Error::new("ReferenceError", "uninitialized this"));
+        }
+        Ok((base, receiver))
+    }
+
+    fn super_accessors(base: &Value, key: &str) -> (Option<Value>, Option<Value>) {
+        let mut current = base.clone();
+        for _ in 0..MAX_CALL_DEPTH {
+            let Some(object) = current.as_object() else {
+                break;
+            };
+            let borrowed = object.borrow();
+            if let Some(property) = borrowed.props.get(key) {
+                return (property.get.clone(), property.set.clone());
+            }
+            let Some(parent) = borrowed.prototype.clone() else {
+                break;
+            };
+            current = parent;
+        }
+        (None, None)
+    }
+
+    fn read_super(
+        &mut self,
+        doc: &mut BaseDocument,
+        env: &Env,
+        key: &str,
+    ) -> Result<(Value, Value)> {
+        let (base, receiver) = Self::super_reference(env)?;
+        let (getter, setter) = Self::super_accessors(&base, key);
+        let value = if let Some(getter) = getter {
+            self.call(doc, getter, receiver.clone(), Vec::new(), false)?
+        } else if setter.is_some() {
+            Value::Undefined
+        } else {
+            self.get_property(doc, &base, key)?
+        };
+        Ok((value, receiver))
+    }
+
+    fn write_super(
+        &mut self,
+        doc: &mut BaseDocument,
+        env: &Env,
+        key: &str,
+        value: Value,
+    ) -> Result<()> {
+        let (base, receiver) = Self::super_reference(env)?;
+        let (getter, setter) = Self::super_accessors(&base, key);
+        if let Some(setter) = setter {
+            self.call(doc, setter, receiver, vec![value], false)?;
+            return Ok(());
+        }
+        if getter.is_some() {
+            return Err(Error::type_error("super property has no setter"));
+        }
+        self.set_property(doc, &receiver, key, value)
+    }
+
     fn exec_statements(
         &mut self,
         doc: &mut BaseDocument,
@@ -710,16 +810,30 @@ impl<B: RuntimeBridge> Guest<B> {
             self.tick()?;
             match self.exec_stmt(doc, statement, env)? {
                 Flow::Normal => {}
-                Flow::Return(value) => return Ok(Flow::Return(value)),
-                Flow::Break => return Ok(Flow::Break),
-                Flow::Continue => return Ok(Flow::Continue),
+                other => return Ok(other),
             }
         }
         Ok(Flow::Normal)
     }
 
     fn exec_stmt(&mut self, doc: &mut BaseDocument, stmt: &Stmt, env: &Env) -> ExecResult {
+        self.exec_labeled(doc, stmt, env, &[])
+    }
+
+    fn exec_labeled(
+        &mut self,
+        doc: &mut BaseDocument,
+        stmt: &Stmt,
+        env: &Env,
+        labels: &[String],
+    ) -> ExecResult {
         match stmt {
+            Stmt::Label(names, body) => {
+                match self.exec_labeled(doc, body, env, names)? {
+                    Flow::Break(Some(name)) if names.contains(&name) => Ok(Flow::Normal),
+                    other => Ok(other),
+                }
+            }
             Stmt::Empty => Ok(Flow::Normal),
             Stmt::Expr(expr) => {
                 self.eval_expr(doc, expr, env)?;
@@ -767,8 +881,9 @@ impl<B: RuntimeBridge> Guest<B> {
                 while self.eval_expr(doc, test, env)?.truthy() {
                     self.tick()?;
                     match self.exec_stmt(doc, body, env)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue(None) => {}
+                        Flow::Continue(Some(name)) if labels.contains(&name) => {}
+                        Flow::Break(None) => break,
                         other => return Ok(other),
                     }
                 }
@@ -778,8 +893,9 @@ impl<B: RuntimeBridge> Guest<B> {
                 loop {
                     self.tick()?;
                     match self.exec_stmt(doc, body, env)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue(None) => {}
+                        Flow::Continue(Some(name)) if labels.contains(&name) => {}
+                        Flow::Break(None) => break,
                         other => return Ok(other),
                     }
                     if !self.eval_expr(doc, test, env)?.truthy() {
@@ -811,8 +927,9 @@ impl<B: RuntimeBridge> Guest<B> {
                     }
                     self.tick()?;
                     match self.exec_stmt(doc, body, &loop_env)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue(None) => {}
+                        Flow::Continue(Some(name)) if labels.contains(&name) => {}
+                        Flow::Break(None) => break,
                         other => return Ok(other),
                     }
                     if let Some(update) = update {
@@ -847,8 +964,9 @@ impl<B: RuntimeBridge> Guest<B> {
                         self.bind_pattern(doc, pattern, value, &loop_env)?;
                     }
                     match self.exec_stmt(doc, body, &loop_env)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
+                        Flow::Normal | Flow::Continue(None) => {}
+                        Flow::Continue(Some(name)) if labels.contains(&name) => {}
+                        Flow::Break(None) => break,
                         other => return Ok(other),
                     }
                 }
@@ -910,17 +1028,16 @@ impl<B: RuntimeBridge> Guest<B> {
                 if let Some(start) = start {
                     for (_, body) in cases.iter().skip(start) {
                         match self.exec_statements(doc, body, &switch_env)? {
-                            Flow::Break => break,
-                            other @ Flow::Return(_) => return Ok(other),
-                            Flow::Continue => return Ok(Flow::Continue),
+                            Flow::Break(None) => break,
                             Flow::Normal => {}
+                            other => return Ok(other),
                         }
                     }
                 }
                 Ok(Flow::Normal)
             }
-            Stmt::Break => Ok(Flow::Break),
-            Stmt::Continue => Ok(Flow::Continue),
+            Stmt::Break(label) => Ok(Flow::Break(label.clone())),
+            Stmt::Continue(label) => Ok(Flow::Continue(label.clone())),
         }
     }
 
@@ -952,6 +1069,9 @@ impl<B: RuntimeBridge> Guest<B> {
                 }
             }
             Expr::This => Ok(Self::lookup(env, "this").unwrap_or(Value::Undefined)),
+            Expr::NewTarget => {
+                Ok(Self::lookup(env, "\0new_target").unwrap_or(Value::Undefined))
+            }
             Expr::Array(items) => {
                 let mut values = Vec::with_capacity(items.len().min(MAX_ARRAY_LENGTH));
                 for item in items {
@@ -985,12 +1105,24 @@ impl<B: RuntimeBridge> Guest<B> {
                     match entry {
                         ObjectEntry::Property(key, value) => {
                             let value = self.eval_expr(doc, value, env)?;
-                            object.put(key, value);
+                            if key == "__proto__" {
+                                if matches!(value, Value::Object(_) | Value::Null) {
+                                    if let Some(target) = object.as_object() {
+                                        target.borrow_mut().prototype = Some(value);
+                                    }
+                                }
+                            } else {
+                                object.put(key, value);
+                            }
                         }
                         ObjectEntry::Computed(key, value) => {
                             let key = property_key(&self.eval_expr(doc, key, env)?);
                             let value = self.eval_expr(doc, value, env)?;
                             self.set_property(doc, &object, &key, value)?;
+                        }
+                        ObjectEntry::ComputedMethod(key, function) => {
+                            let key = property_key(&self.eval_expr(doc, key, env)?);
+                            object.put(&key, self.make_method(function, env, &object));
                         }
                         ObjectEntry::Spread(value) => {
                             let spread = self.eval_expr(doc, value, env)?;
@@ -1001,10 +1133,10 @@ impl<B: RuntimeBridge> Guest<B> {
                             }
                         }
                         ObjectEntry::Method(key, function) => {
-                            object.put(key, self.make_function(function.clone(), Rc::clone(env)));
+                            object.put(key, self.make_method(function, env, &object));
                         }
                         ObjectEntry::Getter(key, function) => {
-                            let getter = self.make_function(function.clone(), Rc::clone(env));
+                            let getter = self.make_method(function, env, &object);
                             if let Some(obj) = object.as_object() {
                                 let mut obj = obj.borrow_mut();
                                 let prop = obj
@@ -1015,7 +1147,7 @@ impl<B: RuntimeBridge> Guest<B> {
                             }
                         }
                         ObjectEntry::Setter(key, function) => {
-                            let setter = self.make_function(function.clone(), Rc::clone(env));
+                            let setter = self.make_method(function, env, &object);
                             if let Some(obj) = object.as_object() {
                                 let mut obj = obj.borrow_mut();
                                 let prop = obj
@@ -1087,6 +1219,14 @@ impl<B: RuntimeBridge> Guest<B> {
             }
             Expr::Assign(op, target, rhs) => {
                 if op == "=" {
+                    if let Expr::Member(object, key) = target.as_ref() {
+                        if is_super(object) {
+                            let key = property_key(&self.eval_expr(doc, key, env)?);
+                            let value = self.eval_expr(doc, rhs, env)?;
+                            self.write_super(doc, env, &key, value.clone())?;
+                            return Ok(value);
+                        }
+                    }
                     let value = self.eval_expr(doc, rhs, env)?;
                     self.assign_target(doc, target, env, value.clone())?;
                     return Ok(value);
@@ -1117,6 +1257,10 @@ impl<B: RuntimeBridge> Guest<B> {
                 Ok(if *prefix { next } else { old })
             }
             Expr::Member(target, key) => {
+                if is_super(target) {
+                    let key = property_key(&self.eval_expr(doc, key, env)?);
+                    return self.read_super(doc, env, &key).map(|(value, _)| value);
+                }
                 let object = self.eval_expr(doc, target, env)?;
                 let key = property_key(&self.eval_expr(doc, key, env)?);
                 let mut label = call_label(target);
@@ -1147,9 +1291,26 @@ impl<B: RuntimeBridge> Guest<B> {
                         ));
                     }
                     let args = self.eval_arguments(doc, arguments, env)?;
-                    let instance = self.call(doc, parent, Value::Undefined, args, true)?;
+                    let target = Self::lookup(env, "\0new_target")
+                        .unwrap_or_else(|| parent.clone());
+                    let parsed = parent
+                        .as_object()
+                        .and_then(|object| object.borrow().function.clone());
+                    let instance = if let Some(function) = parsed {
+                        self.call_with_target(
+                            doc,
+                            function,
+                            Value::Undefined,
+                            args,
+                            true,
+                            target.clone(),
+                        )?
+                    } else {
+                        self.call(doc, parent, Value::Undefined, args, true)?
+                    };
                     if let Some(object) = instance.as_object() {
-                        if let Some(prototype) = Self::lookup(env, "\0function_prototype") {
+                        let prototype = target.get("prototype");
+                        if matches!(prototype, Value::Object(_)) {
                             object.borrow_mut().prototype = Some(prototype);
                         }
                     } else {
@@ -1185,6 +1346,11 @@ impl<B: RuntimeBridge> Guest<B> {
                     return Ok(instance);
                 }
                 let (function, receiver, label) = match callee.as_ref() {
+                    Expr::Member(object, key) if is_super(object) => {
+                        let key = property_key(&self.eval_expr(doc, key, env)?);
+                        let (function, receiver) = self.read_super(doc, env, &key)?;
+                        (function, receiver, format!("super.{key}"))
+                    }
                     Expr::Member(object, key) => {
                         let receiver = self.eval_expr(doc, object, env)?;
                         let key = property_key(&self.eval_expr(doc, key, env)?);
@@ -1266,6 +1432,41 @@ impl<B: RuntimeBridge> Guest<B> {
                     }
                 }
                 Ok(value)
+            }
+            Expr::TemplateObject(site) => {
+                if site.cooked.len() > MAX_ARRAY_LENGTH {
+                    return Err(Error::new("RangeError", "template exceeds element limit"));
+                }
+                let strings = site.cached.get_or_init(|| {
+                    let array = |parts: &[Vec<u16>]| {
+                        Value::array(
+                            parts
+                                .iter()
+                                .map(|part| Value::String(Rc::from(part.clone())))
+                                .collect(),
+                        )
+                    };
+                    let raw = array(&site.raw);
+                    if let Some(object) = raw.as_object() {
+                        object.borrow_mut().frozen = true;
+                    }
+                    let cooked = array(&site.cooked);
+                    if let Some(object) = cooked.as_object() {
+                        let mut object = object.borrow_mut();
+                        object.props.insert(
+                            "raw".into(),
+                            Property {
+                                value: raw,
+                                get: None,
+                                set: None,
+                                enumerable: false,
+                            },
+                        );
+                        object.frozen = true;
+                    }
+                    cooked
+                });
+                Ok(strings.clone())
             }
             Expr::Template(parts) => {
                 let mut text = String::new();
@@ -1378,6 +1579,7 @@ impl<B: RuntimeBridge> Guest<B> {
                 .insert(name.clone(), function.clone());
         }
         let prototype = Value::object("Object");
+        self.declare(&env, "\0home", prototype.clone());
         if let Some(parent) = &parent_constructor {
             let parent_proto = self.get_property(doc, parent, "prototype")?;
             if let Some(proto) = prototype.as_object() {
@@ -1391,12 +1593,12 @@ impl<B: RuntimeBridge> Guest<B> {
             if method.name == "constructor" {
                 continue;
             }
-            let value = self.make_function(method.function.clone(), Rc::clone(&env));
             let target = if method.is_static {
                 &function
             } else {
                 &prototype
             };
+            let value = self.make_method(&method.function, &env, target);
             if method.getter || method.setter {
                 if let Some(object) = target.as_object() {
                     let mut object = object.borrow_mut();
@@ -1549,6 +1751,10 @@ impl<B: RuntimeBridge> Guest<B> {
                 Ok(())
             }
             Expr::Member(object, key) => {
+                if is_super(object) {
+                    let key = property_key(&self.eval_expr(doc, key, env)?);
+                    return self.write_super(doc, env, &key, value);
+                }
                 let object = self.eval_expr(doc, object, env)?;
                 let key = property_key(&self.eval_expr(doc, key, env)?);
                 self.set_property(doc, &object, &key, value)

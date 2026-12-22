@@ -1,0 +1,67 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Date</title>
+<h1 id="result">Checking Date</h1>
+<script>
+var result = document.getElementById("result");
+var current = "startup";
+function check(name, ok) {
+    current = name;
+    if (!ok) throw name;
+}
+try {
+    check("global", typeof Date === "function");
+    check("function", typeof Date() === "string");
+    check("clock", typeof Date.now() === "number");
+    check("today", new Date() instanceof Date);
+    var t = Date.UTC(2020, 1, 29, 12, 30, 15, 250);
+    check("UTC", t === 1582979415250);
+    var d = new Date(t);
+    var iso = "2020-02-29T12:30:15.250Z";
+    check("tag", Object.prototype.toString.call(d) === "[object Date]");
+    check("ISO", d.toISOString() === iso);
+    check("parse", Date.parse(iso) === t);
+    check("string constructor", new Date(iso).getTime() === t);
+    check("copy", new Date(d).valueOf() === t);
+    check("local", new Date(2020, 1, 29, 12, 30, 15, 250).getTime() === t);
+    check("year", d.getFullYear() === 2020);
+    check("month", d.getUTCMonth() === 1);
+    check("date", d.getDate() === 29);
+    check("weekday", d.getUTCDay() === 6);
+    check("hours", d.getHours() === 12);
+    check("minutes", d.getUTCMinutes() === 30);
+    check("seconds", d.getSeconds() === 15);
+    check("ms", d.getUTCMilliseconds() === 250);
+    check("offset", d.getTimezoneOffset() === 0);
+    check("primitive", d[Symbol.toPrimitive]("default") === d.toString());
+    check("numeric hint", d[Symbol.toPrimitive]("number") === t);
+    check("JSON", JSON.stringify({d:d}) === '{"d":"2020-02-29T12:30:15.250Z"}');
+    check("UTC text", d.toUTCString() === "Sat, 29 Feb 2020 12:30:15 GMT");
+    check("GMT", d.toGMTString() === d.toUTCString());
+    check("parse UTC", Date.parse(d.toUTCString()) === t - 250);
+    check("parse local", Date.parse(d.toString()) === t - 250);
+    check("short year", Date.UTC(70, 0) === 0);
+    check("year zero", new Date(0, 0).getFullYear() === 1900);
+    check("date only", Date.parse("1970-01-01") === 0);
+    check("east", Date.parse("1970-01-01T01:30+01:30") === 0);
+    check("west", Date.parse("1969-12-31T19:00-05:00") === 0);
+    check("midnight", Date.parse("1969-12-31T24:00") === 0);
+    check("negative", new Date(-1).toISOString() === "1969-12-31T23:59:59.999Z");
+    check("overflow", d.setUTCMonth(13) === Date.UTC(2021, 2, 1, 12, 30, 15, 250));
+    check("reset", d.setTime(0.9) === 0);
+    check("borrow", d.setMilliseconds(-1) === -1);
+    check("clip", isNaN(new Date(8640000000000001).getTime()));
+    check("limit", new Date(8640000000000000).toISOString() === "+275760-09-13T00:00:00.000Z");
+    var bad = new Date("bad");
+    check("invalid", isNaN(bad.getTime()));
+    check("invalid text", bad.toString() === "Invalid Date");
+    check("invalid JSON", bad.toJSON() === null);
+    var range = false;
+    try { bad.toISOString(); } catch (e) { range = e.name === "RangeError"; }
+    check("range", range);
+    check("repair", bad.setUTCFullYear(1970) === 0);
+    result.textContent = "Date checks passed";
+} catch (error) {
+    result.textContent = "Date checks failed: " + current;
+}
+</script>

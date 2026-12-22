@@ -1,0 +1,134 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Syntax checks</title>
+<h1>Syntax checks pending</h1>
+<script>
+const heading = document.querySelector("h1");
+let current = "startup";
+function check(name, condition) {
+    current = name;
+    if (!condition) throw name;
+}
+try {
+    current = "labels";
+    let count = 0;
+    outer: for (let i = 0; i < 4; i++) {
+        for (let j = 0; j < 3; j++) {
+            count++;
+            continue outer;
+        }
+        count += 100;
+    }
+    check("nested continue", count === 4);
+    block: {
+        count++;
+        break block;
+        count += 100;
+    }
+    check("block break", count === 5);
+    count = 0;
+    scan: for (let i = 0; i < 5; i++) {
+        switch (i) {
+            case 1: continue scan;
+            case 3: break scan;
+        }
+        count += i;
+    }
+    check("switch propagation", count === 2);
+    count = 0;
+    first: second: while (count < 3) {
+        count++;
+        continue first;
+    }
+    check("nested labels", count === 3);
+    count = 0;
+    repeat: do {
+        count++;
+        if (count < 3) continue repeat;
+        break repeat;
+    } while (count < 10);
+    check("do while", count === 3);
+    count = 0;
+    values: for (const value of [1, 2, 3]) {
+        if (value === 2) continue values;
+        count += value;
+    }
+    check("for of", count === 4);
+    count = 0;
+    keys: for (const key in {a: 1, b: 2}) {
+        if (key === "a") continue keys;
+        count++;
+    }
+    check("for in", count === 1);
+
+    current = "classes";
+    class A {
+        constructor() { this.n = 4; this.target = new.target; }
+        m() { return this.n; }
+        static label() { return this.marker; }
+        get doubled() { return this.n * 2; }
+        set saved(v) { this.savedValue = v; }
+    }
+    class B extends A {
+        constructor() { super(); this.initial = super.m(); }
+        m() { return super.m() + 1; }
+        computed(k) { return super[k](); }
+        write(v) { super.n = v; }
+        read() { return super.doubled; }
+        save(v) { super.saved = v; }
+        static label() { return super.label() + "B"; }
+    }
+    class C extends B {
+        m() { return super.m() + 2; }
+    }
+    C.marker = "C";
+    const instance = new C();
+    check("constructor super method", instance.initial === 4);
+    check("three class chain", instance.m() === 7);
+    check("computed super", instance.computed("m") === 4);
+    check("static receiver", C.label() === "CB");
+    check("getter receiver", instance.read() === 8);
+    instance.write(9);
+    check("super assignment", instance.n === 9);
+    check("prototype unchanged", A.prototype.n === undefined);
+    instance.save(11);
+    check("setter receiver", instance.savedValue === 11);
+    check("derived new target", instance.target === C);
+    const base = {m() { return this.n; }};
+    const obj = {__proto__: base, n: 12, m() { return super.m() + 1; }};
+    check("object method home", obj.m() === 13);
+
+    current = "templates";
+    function capture(strings, value) { return [strings, value]; }
+    function site(v) { return capture`a\n${v}c`; }
+    const one = site(1);
+    const two = site(2);
+    check("site identity", one[0] === two[0]);
+    check("substitutions", one[1] === 1 && two[1] === 2);
+    check("cooked", one[0][0] === "a\n");
+    check("raw backslash", one[0].raw[0] === "a\\n");
+    check("tail", one[0][1] === "c");
+    check("frozen cooked", Object.isFrozen(one[0]));
+    check("frozen raw", Object.isFrozen(one[0].raw));
+    check("separate sites", capture`x`[0] !== capture`x`[0]);
+    check("empty segments", capture`${1}${2}`[0].length === 3);
+    const tag = {n: 20, run(s, v) { return this.n + v; }};
+    check("member tag", tag.run`${3}` === 23);
+    function factory() { return capture; }
+    check("call tag", factory()`hello`[0][0] === "hello");
+    check("non string result", typeof capture`x` === "object");
+
+    current = "new target";
+    function Probe() {
+        if (new.target) this.seen = new.target;
+        else return new.target;
+    }
+    check("ordinary call", Probe() === undefined);
+    check("constructor call", new Probe().seen === Probe);
+    function ArrowProbe() { this.read = () => new.target; }
+    check("lexical arrow", new ArrowProbe().read() === ArrowProbe);
+    heading.textContent = "Syntax checks passed";
+} catch (error) {
+    heading.textContent = "Syntax checks failed: " + current;
+}
+</script>
