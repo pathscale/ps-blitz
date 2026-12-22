@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,minimum-scale=1,initial-scale=1">
+<title>The Daily Placeholder</title>
+<!-- A hand-written news front page with invented content. It covers the layout a
+     large front page leans on: a sticky banner slot, a masthead, a checkbox-driven
+     menu, horizontally scrolling card rows, named grid lines with a left column that
+     appears on wide viewports, picture cards with overlays, clamped headlines,
+     floated media, a numbered list and a multi-column footer. No scripts and no
+     network requests. -->
+<style>
+  :root {
+    --brand: #17324d; --brand-text: #ffffff; --rule: #c9ced3; --text: #15181b;
+    --muted: #5c656e; --news: #a3341f; --opinion: #a8590a; --opinion-bg: #fdf3e7;
+    --sport: #11628c; --culture: #6d5a2c; --card-gap: 20px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--text); font: 15px/1.35 Georgia, serif; }
+  a { color: inherit; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  ul, ol { margin: 0; padding: 0; list-style: none; }
+  h2, h3, p { margin: 0; }
+  img, svg { display: block; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .wrap { position: relative; max-width: 1300px; margin: 0 auto; padding: 0 20px; }
+
+  .ad-slot { position: sticky; top: 0; z-index: 30; background: #f0f1f2; border-bottom: 1px solid var(--rule); }
+  .ad-slot div { width: 728px; max-width: 100%; height: 90px; margin: 0 auto; padding-top: 34px; text-align: center; color: var(--muted); font: 12px sans-serif; }
+
+  .top-bar { background: #0f2437; color: var(--brand-text); font: 14px sans-serif; }
+  .top-bar .wrap { display: flex; flex-direction: row; justify-content: flex-end; }
+  .top-bar a { display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-left: 1px solid rgba(255, 255, 255, .25); }
+
+  .highlights { background: #eef2f5; }
+  .scroller { display: grid; grid-auto-flow: column; grid-auto-columns: 280px; gap: var(--card-gap); overflow-x: auto; padding: 12px 0; }
+  .highlights li { display: flex; flex-direction: row-reverse; justify-content: space-between; gap: 10px; border-left: 1px solid var(--rule); padding-left: 10px; }
+  .highlights img { flex: none; width: 88px; height: 88px; border-radius: 50%; object-fit: cover; }
+
+  .masthead { background: var(--brand); color: var(--brand-text); }
+  .masthead .wrap { min-height: 128px; }
+  .logo { float: right; width: 300px; margin-top: 14px; }
+  .pillars { position: absolute; left: 20px; bottom: 0; display: flex; flex-direction: row; }
+  .pillars a { display: block; padding: 8px 14px 12px; border-left: 1px solid rgba(255, 255, 255, .3); border-top: 4px solid transparent; font-size: 20px; font-weight: bold; }
+  .pillars li:nth-child(1) a { border-top-color: #ff8a73; }
+  .pillars li:nth-child(2) a { border-top-color: #ffb066; }
+  .pillars li:nth-child(3) a { border-top-color: #7cc4ea; }
+  .pillars li:nth-child(4) a { border-top-color: #dccb96; }
+  .menu-toggle { position: absolute; right: 20px; bottom: 10px; z-index: 24; padding: 6px 12px; border-radius: 16px; background: #ffd84d; color: #15181b; font: bold 14px sans-serif; cursor: pointer; }
+  .menu { display: none; background: var(--brand); color: var(--brand-text); border-top: 1px solid rgba(255, 255, 255, .3); }
+  #menu-state { position: absolute; opacity: 0; }
+  #menu-state:checked ~ .menu { display: block; }
+  .menu .wrap { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px; padding-top: 16px; padding-bottom: 24px; }
+  .menu li { padding: 4px 0; }
+  .search { grid-column: 1 / -1; display: flex; gap: 8px; }
+  .search input { flex: 1; padding: 8px 12px; border: 1px solid #8fa3b5; border-radius: 20px; background: transparent; color: inherit; }
+  .search button, .signup button { padding: 8px 16px; border: 0; border-radius: 20px; background: #ffd84d; }
+
+  .front { display: grid; grid-template-columns: [viewport-start] minmax(0, 1fr) [content-start title-start] repeat(12, minmax(0, 80px)) [content-end title-end] minmax(0, 1fr) [viewport-end]; column-gap: 20px; border-top: 1px solid var(--rule); padding: 8px 0 28px; }
+  .front > header { grid-column: title; display: flex; justify-content: space-between; align-items: baseline; padding-bottom: 12px; }
+  .front > header h2 { font-size: 24px; color: var(--accent, var(--text)); }
+  .front > header button { border: 0; background: none; color: var(--muted); font: 13px sans-serif; }
+  .front > .body { grid-column: content; min-width: 0; }
+  @media (min-width: 1140px) {
+    .front { grid-template-columns: [viewport-start] minmax(0, 1fr) [title-start] repeat(2, 80px) [title-end content-start] repeat(10, minmax(0, 80px)) [content-end] minmax(0, 1fr) [viewport-end]; }
+    .front > header { display: block; border-right: 1px solid var(--rule); }
+  }
+
+  .cards { display: grid; gap: var(--card-gap); }
+  .cards + .cards { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--rule); }
+  .two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .card { position: relative; display: flex; flex-direction: column; gap: 6px; }
+  .card .cover { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 1; }
+  .card h3 { font-size: 17px; font-weight: 500; line-height: 1.15; }
+  .card .kicker { color: var(--accent, var(--news)); font-weight: bold; }
+  .card footer { margin-top: auto; color: var(--muted); font: 12px sans-serif; display: flex; justify-content: space-between; }
+  .card.lead { flex-direction: row-reverse; gap: 20px; }
+  .card.lead .media { flex: 0 0 66%; }
+  .card.lead h3 { font-size: 32px; }
+  .media { position: relative; overflow: hidden; background: #d9dee2; }
+  .media img { width: 100%; aspect-ratio: 5 / 4; object-fit: cover; }
+  .pill { position: absolute; right: 8px; bottom: 8px; display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 12px; background: rgba(0, 0, 0, .7); color: #fff; font: bold 12px sans-serif; }
+  .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+  .sublinks { position: relative; z-index: 2; display: flex; gap: 20px; }
+  .sublinks li { flex: 1; padding-top: 4px; border-top: 1px solid var(--rule); font-size: 14px; }
+
+  .news { --accent: var(--news); }
+  .sport { --accent: var(--sport); }
+  .culture { --accent: var(--culture); }
+  .opinion { --accent: var(--opinion); background: var(--opinion-bg); }
+  .opinion .card { min-height: 210px; border-top: 1px solid var(--accent); padding-top: 6px; }
+  .opinion .byline { color: var(--accent); font-style: italic; }
+  .opinion .cutout { position: absolute; right: 0; bottom: 18px; width: 96px; height: 96px; }
+  .quote { display: inline-block; width: 18px; height: 12px; fill: var(--accent); }
+
+  .dark { background: #20242a; color: #f4f5f6; }
+  .dark .media { float: left; width: 58%; margin-right: 20px; }
+  .dark .media img { aspect-ratio: 16 / 9; }
+  .dark .body::after { content: ""; display: block; clear: both; }
+
+  .most-read { display: grid; grid-template-rows: repeat(5, auto); grid-auto-flow: column; grid-template-columns: 1fr 1fr; column-gap: 20px; counter-reset: rank; }
+  .most-read li { display: flex; gap: 12px; min-height: 60px; padding: 6px 0; border-top: 1px solid var(--rule); counter-increment: rank; }
+  .most-read li::before { content: counter(rank); flex: none; width: 36px; color: var(--news); font-size: 34px; line-height: 1; }
+  .topics { display: flex; flex-wrap: wrap; gap: 8px; }
+  .topics a { padding: 6px 12px; border: 1px solid var(--rule); border-radius: 16px; font: 13px sans-serif; }
+
+  .page-footer { background: var(--brand); color: var(--brand-text); padding: 16px 0 32px; font: 14px sans-serif; }
+  .page-footer .signup { float: left; width: 30%; }
+  .page-footer .signup input { width: 100%; margin: 8px 0; padding: 8px; }
+  .page-footer .links { margin-left: 33%; columns: 3; column-gap: 20px; }
+  .page-footer .links li { padding: 5px 0; break-inside: avoid; }
+  .page-footer small { display: block; clear: both; padding-top: 20px; }
+</style>
+</head>
+<body>
+<a class="sr-only" href="#maincontent">Skip to main content</a>
+<aside class="ad-slot"><div>Banner slot, 728 by 90</div></aside>
+<header>
+  <div class="top-bar"><div class="wrap">
+    <a href="#">Print edition</a>
+    <a href="#">Jobs</a>
+    <a href="#"><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><circle cx="7" cy="4" r="3"/><path d="M1 14a6 6 0 0 1 12 0z"/></svg>Sign in</a>
+  </div></div>
+  <section class="highlights" aria-label="Highlights"><div class="wrap"><ul class="scroller">
+    <li><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='88' height='88'%3E%3Crect width='88' height='88' fill='%23719fb8'/%3E%3C/svg%3E"><a href="#">Ten quiet walks for a short winter afternoon</a></li>
+    <li><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='88' height='88'%3E%3Crect width='88' height='88' fill='%23b88f71'/%3E%3C/svg%3E"><a href="#">How to mend a wooden chair with one clamp</a></li>
+    <li><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='88' height='88'%3E%3Crect width='88' height='88' fill='%2382a878'/%3E%3C/svg%3E"><a href="#"><svg class="quote" viewBox="0 0 18 12"><path d="M0 12L3 0h5L6 12zM10 12L13 0h5l-2 12z"/></svg> I kept a weather diary for thirty years</a></li>
+    <li><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='88' height='88'%3E%3Crect width='88' height='88' fill='%239d82b5'/%3E%3C/svg%3E"><a href="#">The village choir that sings only in the rain</a></li>
+    <li><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='88' height='88'%3E%3Crect width='88' height='88' fill='%23b8ae71'/%3E%3C/svg%3E"><a href="#">Six soups that taste better on the second day</a></li>
+  </ul></div></section>
+  <nav class="masthead" aria-label="Sections">
+    <input type="checkbox" id="menu-state" aria-label="Show the full menu">
+    <div class="wrap">
+      <a class="logo" href="#"><span class="sr-only">The Daily Placeholder, home</span><svg viewBox="0 0 300 60" fill="currentColor" aria-hidden="true"><path d="M0 8h36v8H22v36h-8V16H0zM48 8h8v18h16V8h8v44h-8V34H56v18h-8zM92 8h30v8h-22v10h18v8h-18v10h22v8H92z"/><rect x="140" y="8" width="160" height="18" rx="3"/><rect x="140" y="34" width="120" height="18" rx="3"/></svg></a>
+      <ul class="pillars"><li><a href="#news">News</a></li><li><a href="#opinion">Opinion</a></li><li><a href="#sport">Sport</a></li><li><a href="#culture">Culture</a></li></ul>
+      <label class="menu-toggle" for="menu-state">Menu</label>
+    </div>
+    <div class="menu"><div class="wrap">
+      <form class="search" action="#"><label class="sr-only" for="search">Search</label><input id="search" type="text" name="q" placeholder="Search the Placeholder" required><button type="submit">Search</button></form>
+      <ul><li><a href="#">Town</a></li><li><a href="#">Region</a></li><li><a href="#">Weather</a></li><li><a href="#">Science</a></li></ul>
+      <ul><li><a href="#">Columns</a></li><li><a href="#">Letters</a></li><li><a href="#">Cartoons</a></li></ul>
+      <ul><li><a href="#">Rowing</a></li><li><a href="#">Chess</a></li><li><a href="#">Cycling</a></li></ul>
+      <ul><li><a href="#">Books</a></li><li><a href="#">Music</a></li><li><a href="#">Stage</a></li></ul>
+    </div></div>
+  </nav>
+</header>
+
+<main id="maincontent">
+  <section id="news" class="front news">
+    <header><h2>News</h2><button type="button" aria-expanded="true">Hide</button></header>
+    <div class="body">
+      <ul class="cards"><li class="card lead">
+        <a class="cover" href="#" aria-label="Old harbour bridge reopens after two years of repairs"></a>
+        <div class="media"><picture><source media="(min-width: 740px)" srcset="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%238fb3c7'/%3E%3Cpath d='M0 300Q250 120 500 300V400H0z' fill='%23425b6b'/%3E%3C/svg%3E"><img alt="A plain drawing of an arched bridge" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%238fb3c7'/%3E%3Cpath d='M0 300Q250 120 500 300V400H0z' fill='%23425b6b'/%3E%3C/svg%3E"></picture><span class="pill">Live</span></div>
+        <div><h3><span class="kicker">Harbour / </span>Old bridge reopens after two years of repairs</h3><p>Walkers crossed first, followed by a brass band and a very slow tractor.</p><footer><time datetime="2000-01-01T08:00:00Z">1h ago</time><span>42 comments</span></footer></div>
+      </li></ul>
+      <ul class="cards two">
+        <li class="card"><a class="cover" href="#" aria-label="Library extends its opening hours"></a><div class="media"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%23c7a98f'/%3E%3C/svg%3E"></div><h3><span class="kicker">Town / </span>Library extends its opening hours after a busy autumn</h3><footer><time datetime="2000-01-01T07:00:00Z">2h ago</time></footer><ul class="sublinks"><li><a href="#">Reading room to gain a second stove</a></li><li><a href="#">Where the new shelves will go</a></li></ul></li>
+        <li class="card"><a class="cover" href="#" aria-label="Orchard counts its best harvest"></a><div class="media"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%239dbb8a'/%3E%3C/svg%3E"><span class="pill">Gallery</span></div><h3><span class="kicker">Region / </span>Orchard counts its best harvest in a decade</h3><footer><time datetime="2000-01-01T06:00:00Z">3h ago</time></footer><ul class="sublinks"><li><a href="#">Five apples worth seeking out</a></li><li><a href="#">Cider makers ask for more crates</a></li></ul></li>
+      </ul>
+      <ul class="cards four">
+        <li class="card"><a class="cover" href="#" aria-label="Night bus trial begins"></a><h3 class="clamp"><span class="kicker">Transport / </span>Night bus trial begins on the hill route, with a stop at the bakery and another beside the old mill for early workers</h3><footer><time datetime="2000-01-01T05:00:00Z">4h ago</time></footer></li>
+        <li class="card"><a class="cover" href="#" aria-label="Clock tower runs fast"></a><h3 class="clamp">Clock tower found to run four minutes fast</h3><footer><time datetime="2000-01-01T05:00:00Z">4h ago</time></footer></li>
+        <li class="card"><a class="cover" href="#" aria-label="Beavers return"></a><h3 class="clamp">Beavers return to the upper stream and promptly move the footpath</h3><footer><time datetime="2000-01-01T04:00:00Z">5h ago</time></footer></li>
+        <li class="card"><a class="cover" href="#" aria-label="School garden wins"></a><h3 class="clamp">School garden wins a prize for its beans</h3><footer><time datetime="2000-01-01T04:00:00Z">5h ago</time></footer></li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="opinion" class="front opinion">
+    <header><h2>Opinion</h2><button type="button" aria-expanded="true">Hide</button></header>
+    <div class="body"><ul class="cards four">
+      <li class="card"><h3><svg class="quote" viewBox="0 0 18 12"><path d="M0 12L3 0h5L6 12zM10 12L13 0h5l-2 12z"/></svg> Benches are the best thing a street can have</h3><span class="byline">A. Columnist</span><svg class="cutout" viewBox="0 0 96 96"><circle cx="48" cy="34" r="22" fill="#d9b48f"/><path d="M8 96a40 40 0 0 1 80 0z" fill="#7a5c3d"/></svg></li>
+      <li class="card"><h3><svg class="quote" viewBox="0 0 18 12"><path d="M0 12L3 0h5L6 12zM10 12L13 0h5l-2 12z"/></svg> Let the verges grow, then let them grow more</h3><span class="byline">B. Columnist</span><svg class="cutout" viewBox="0 0 96 96"><circle cx="48" cy="34" r="22" fill="#b98a66"/><path d="M8 96a40 40 0 0 1 80 0z" fill="#3d5f7a"/></svg></li>
+      <li class="card"><h3><svg class="quote" viewBox="0 0 18 12"><path d="M0 12L3 0h5L6 12zM10 12L13 0h5l-2 12z"/></svg> A good map should leave something out</h3><span class="byline">C. Columnist</span><svg class="cutout" viewBox="0 0 96 96"><circle cx="48" cy="34" r="22" fill="#e3c3a4"/><path d="M8 96a40 40 0 0 1 80 0z" fill="#5f7a3d"/></svg></li>
+      <li class="card"><h3>The Placeholder view on slow post</h3><span class="byline">Editorial</span></li>
+    </ul></div>
+  </section>
+
+  <section id="sport" class="front sport">
+    <header><h2>Sport</h2><button type="button" aria-expanded="true">Hide</button></header>
+    <div class="body"><ul class="scroller">
+      <li class="card"><div class="media"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%237fb0c9'/%3E%3C/svg%3E"></div><h3><span class="kicker">Rowing / </span>Eights set a course record into the wind</h3></li>
+      <li class="card"><div class="media"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%23a5a5a5'/%3E%3C/svg%3E"></div><h3><span class="kicker">Chess / </span>Final drawn after ninety careful moves</h3></li>
+      <li class="card"><div class="media"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%23c9b57f'/%3E%3C/svg%3E"></div><h3><span class="kicker">Cycling / </span>Hill stage shortened by sheep</h3></li>
+      <li class="card"><div class="media"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%2388b59a'/%3E%3C/svg%3E"></div><h3><span class="kicker">Bowls / </span>New green declared almost flat</h3></li>
+      <li class="card"><div class="media"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%23b58888'/%3E%3C/svg%3E"></div><h3><span class="kicker">Running / </span>Lantern race sells out in an hour</h3></li>
+    </ul></div>
+  </section>
+
+  <section id="documentary" class="front dark">
+    <header><h2>Film</h2></header>
+    <div class="body">
+      <div class="media"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='360'%3E%3Crect width='640' height='360' fill='%23485563'/%3E%3C/svg%3E"><span class="pill"><svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor"><path d="M2 1l9 5-9 5z"/></svg>12:30</span></div>
+      <h3>The lighthouse keeper's garden</h3>
+      <p>A short film about salt, patience and one stubborn rose. Text beside a floated picture has to wrap next to it and then run underneath once the picture ends.</p>
+    </div>
+  </section>
+
+  <section id="culture" class="front culture">
+    <header><h2>Culture</h2><button type="button" aria-expanded="true">Hide</button></header>
+    <div class="body"><ul class="cards two">
+      <li class="card"><div class="media"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%23c2a35c'/%3E%3C/svg%3E"></div><h3><span class="kicker">Books / </span>A novel told entirely in shopping lists</h3><p aria-label="Four stars out of five">&#9733;&#9733;&#9733;&#9733;&#9734;</p></li>
+      <li class="card"><div class="media"><img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='500' height='400'%3E%3Crect width='500' height='400' fill='%23836a94'/%3E%3C/svg%3E"></div><h3><span class="kicker">Music / </span>Quartet records an album in a water tower</h3><p aria-label="Three stars out of five">&#9733;&#9733;&#9733;&#9734;&#9734;</p></li>
+    </ul></div>
+  </section>
+
+  <section id="most-viewed" class="front">
+    <header><h2>Most viewed</h2></header>
+    <div class="body"><ol class="most-read">
+      <li><a href="#">Old bridge reopens after two years of repairs</a></li><li><a href="#">Clock tower found to run four minutes fast</a></li><li><a href="#">Six soups that taste better on the second day</a></li><li><a href="#">Hill stage shortened by sheep</a></li><li><a href="#">Beavers return to the upper stream</a></li>
+      <li><a href="#">Benches are the best thing a street can have</a></li><li><a href="#">Orchard counts its best harvest in a decade</a></li><li><a href="#">A novel told entirely in shopping lists</a></li><li><a href="#">Night bus trial begins on the hill route</a></li><li><a href="#">New green declared almost flat</a></li>
+    </ol></div>
+  </section>
+
+  <section id="trending-topics" class="front">
+    <header><h2>Topics</h2></header>
+    <div class="body topics"><a href="#">Bridges</a><a href="#">Libraries</a><a href="#">Orchards</a><a href="#">Night buses</a><a href="#">Rowing</a><a href="#">Chess</a><a href="#">Gardens</a><a href="#">Weather diaries</a><a href="#">Choirs</a></div>
+  </section>
+</main>
+
+<footer class="page-footer"><div class="wrap">
+  <form class="signup" action="#"><label for="email">A weekly letter with nothing urgent in it</label><input id="email" type="email" placeholder="name@example.com"><button type="submit">Sign up</button></form>
+  <ul class="links"><li><a href="#">About</a></li><li><a href="#">Contact</a></li><li><a href="#">Corrections</a></li><li><a href="#">Archive</a></li><li><a href="#">Writers</a></li><li><a href="#">Topics</a></li><li><a href="#">Newsletters</a></li><li><a href="#">Advertise</a></li><li><a href="#">Accessibility</a></li></ul>
+  <small>Every name, story and picture on this page is invented.</small>
+</div></footer>
+</body>
+</html>

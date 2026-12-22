@@ -83,7 +83,7 @@ fn switch_to(doc: &mut HtmlDocument, shown: usize, hidden: usize) {
 /// is the *pane's* computed styles, and the fixture's substance is in its 21
 /// paragraphs, 16 divs and 15 list items as much as its spans. `*` counts what
 /// the assertion is actually about and does not need revisiting when the
-/// fixture is regenerated from a real transcript.
+/// fixture's text changes.
 fn styled_nodes(doc: &HtmlDocument) -> usize {
     let ids = doc.query_selector_all("#col0 *").unwrap();
     assert!(
