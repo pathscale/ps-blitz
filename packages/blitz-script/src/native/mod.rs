@@ -14,6 +14,7 @@ use blitz_dom::{BaseDocument, NodeId};
 
 mod buffer;
 mod builtins;
+mod date;
 mod dom;
 mod events;
 mod exec;
@@ -331,6 +332,9 @@ impl<B: RuntimeBridge> Guest<B> {
                 }
                 prototype = object.borrow().prototype.clone();
             }
+        }
+        if let Some(value) = self.object_prototype_fallback(receiver, key) {
+            return Ok(value);
         }
         if matches!(receiver, Value::Null | Value::Undefined) {
             return Err(Error::type_error(format!(

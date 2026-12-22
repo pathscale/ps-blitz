@@ -1,0 +1,12 @@
+[
+    (
+        id: "date-native-checks",
+        group: "date",
+        what: "native Date constructors, parsing, arithmetic and serialization pass",
+        open: None,
+        hover: None,
+        click: None,
+        subject: "heading:Date checks passed",
+        expect: Present,
+    ),
+]

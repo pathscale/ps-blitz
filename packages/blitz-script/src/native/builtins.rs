@@ -26,6 +26,7 @@ fn string(v: &Value) -> String {
         Value::Number(n) if *n == 0.0 => "0".into(),
         Value::Number(n) => n.to_string(),
         Value::String(_) => v.text(),
+        Value::Object(_) if v.kind() == "Date" => date::string(v),
         Value::Object(_) if v.kind() == "Array" => {
             v.items().iter().map(string).collect::<Vec<_>>().join(",")
         }
@@ -51,6 +52,7 @@ pub(super) fn number(v: &Value) -> f64 {
                 s.trim().parse().unwrap_or(f64::NAN)
             }
         }
+        Value::Object(_) if v.kind() == "Date" => date::slot(v).unwrap_or(f64::NAN),
         Value::Object(_) => number(&Value::string(string(v))),
     }
 }
@@ -330,6 +332,9 @@ fn json_value(
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         Value::String(v) => serde_json::Value::String(String::from_utf16_lossy(v)),
         Value::Object(object) => {
+            if let Some(t) = date::slot(value) {
+                return Ok(date::json(t));
+            }
             let id = Rc::as_ptr(object) as usize;
             if seen.contains(&id) {
                 return Err(Error::type_error(
@@ -430,6 +435,7 @@ impl<B: RuntimeBridge> Guest<B> {
             "String",
             "Number",
             "Boolean",
+            "Date",
             "Function",
             "Map",
             "Set",
@@ -533,6 +539,8 @@ impl<B: RuntimeBridge> Guest<B> {
             constructor.put("prototype", prototype.clone());
             prototype.put("constructor", constructor);
         }
+        let date_symbol = date::install(&self.global);
+        self.register_symbol_key(&date_symbol);
         let json = Value::object("JSON");
         json.put("parse", native("JSON.parse"));
         json.put("stringify", native("JSON.stringify"));
@@ -604,6 +612,7 @@ impl<B: RuntimeBridge> Guest<B> {
                     "parseInt",
                 ],
                 "Boolean" => &[],
+                "Date" => &["now", "parse", "UTC"],
                 "JSON" => &["parse", "stringify"],
                 "Map" => &["groupBy"],
                 "Set" => &[],
@@ -819,7 +828,14 @@ impl<B: RuntimeBridge> Guest<B> {
         if key == "size" && (kind == "Map" || kind == "Set") {
             return Ok(Some(Value::Number(receiver.items().len() as f64)));
         }
-        if receiver.as_object().is_some()
+        Ok(None)
+    }
+
+    /// `Object.prototype` methods for any object, consulted only after the
+    /// prototype chain: a class or prototype that defines its own `toString`
+    /// or `valueOf` (Date among them) must win over these.
+    pub(super) fn object_prototype_fallback(&mut self, receiver: &Value, key: &str) -> Option<Value> {
+        (receiver.as_object().is_some()
             && matches!(
                 key,
                 "isPrototypeOf"
@@ -829,11 +845,8 @@ impl<B: RuntimeBridge> Guest<B> {
                     | "__lookupSetter__"
                     | "toString"
                     | "valueOf"
-            )
-        {
-            return Ok(Some(self.cached_native(&format!("Object.prototype.{key}"))));
-        }
-        Ok(None)
+            ))
+        .then(|| self.cached_native(&format!("Object.prototype.{key}")))
     }
 
     pub(super) fn builtin_call(
@@ -848,6 +861,9 @@ impl<B: RuntimeBridge> Guest<B> {
         let a0 = arg(0);
         let a1 = arg(1);
         let result = match name {
+            n if n == "Date" || n.starts_with("Date.") => {
+                Some(date::call(&self.global, n, &this, &args, construct)?)
+            }
             "Object" => Some(if matches!(a0, Value::Undefined | Value::Null) {
                 Value::object("Object")
             } else {
