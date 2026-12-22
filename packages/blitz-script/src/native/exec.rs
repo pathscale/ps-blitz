@@ -1149,6 +1149,22 @@ impl<B: RuntimeBridge> Guest<B> {
                     self.assign_target(doc, target, env, value.clone())?;
                     return Ok(value);
                 }
+                if let Expr::Member(object, key) = target.as_ref() {
+                    let object = self.eval_expr(doc, object, env)?;
+                    let key = property_key(&self.eval_expr(doc, key, env)?);
+                    let current = self.get_property(doc, &object, &key)?;
+                    if op == "&&=" && !current.truthy()
+                        || op == "||=" && current.truthy()
+                        || op == "??=" && !matches!(current, Value::Null | Value::Undefined)
+                    {
+                        return Ok(current);
+                    }
+                    let value = self.eval_expr(doc, rhs, env)?;
+                    let result =
+                        self.binary(doc, op.trim_end_matches('='), current, value)?;
+                    self.set_property(doc, &object, &key, result.clone())?;
+                    return Ok(result);
+                }
                 let current = self.eval_expr(doc, target, env)?;
                 if op == "&&=" && !current.truthy()
                     || op == "||=" && current.truthy()
@@ -1162,6 +1178,21 @@ impl<B: RuntimeBridge> Guest<B> {
                 Ok(result)
             }
             Expr::Update(op, target, prefix) => {
+                if let Expr::Member(object, key) = target.as_ref() {
+                    let object = self.eval_expr(doc, object, env)?;
+                    let key = property_key(&self.eval_expr(doc, key, env)?);
+                    let old = self.get_property(doc, &object, &key)?;
+                    let delta = if op == "++" {
+                        1.0
+                    } else if op == "--" {
+                        -1.0
+                    } else {
+                        return Err(Error::syntax("invalid update operator"));
+                    };
+                    let next = Value::Number(to_number(&old) + delta);
+                    self.set_property(doc, &object, &key, next.clone())?;
+                    return Ok(if *prefix { next } else { old });
+                }
                 let old = self.eval_expr(doc, target, env)?;
                 let delta = if op == "++" {
                     1.0

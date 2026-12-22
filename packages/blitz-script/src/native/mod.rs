@@ -802,6 +802,14 @@ impl<B: RuntimeBridge> Guest<B> {
         )))
     }
     pub fn report_error(&mut self, error: Error) {
+        if std::env::var_os("CHUZZ_TRACE_ERRORS").is_some() {
+            eprintln!(
+                "guest error: {}: {} | stack={}",
+                error.name,
+                error.message,
+                error.stack.join(" <- ")
+            );
+        }
         let sequence = self.errors.last().map_or(1, |entry| entry.sequence + 1);
         self.errors.push(DiagnosticEntry {
             sequence,

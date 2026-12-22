@@ -626,7 +626,7 @@ impl RealmHeap {
     pub(super) fn exhausted(&mut self) -> bool {
         if self.exhausted {
             self.prune_expired();
-            self.exhausted = self.objects.len() + self.environments.len() > 131_072;
+            self.exhausted = self.objects.len() + self.environments.len() > 1_048_576;
         }
         self.exhausted
     }
