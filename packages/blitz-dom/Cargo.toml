@@ -17,7 +17,8 @@ default = [
     "woff",
     "accessibility",
     "file-input",
-    "custom-widget"
+    "custom-widget",
+    "floats",
 ]
 custom-widget = ["dep:anyrender", "accessibility"]
 # `image` is declared with default features off, so without these the decoder

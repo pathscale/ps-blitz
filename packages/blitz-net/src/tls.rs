@@ -505,30 +505,20 @@ pub(super) enum Transport {
 
 impl Transport {
     pub async fn read_into(&mut self, buffer: &mut BytesMut) -> Result<usize, Error> {
-        match self {
-            Self::Plain(stream) => {
-                // Read directly into the destination's spare capacity.
-                buffer.reserve(READ_CHUNK);
-                stream
-                    .read_buf(buffer)
-                    .await
-                    .map_err(|error| Error::Io(error.to_string()))
+        let start = buffer.len();
+        buffer.resize(start + READ_CHUNK, 0);
+        let result = match self {
+            Self::Plain(stream) => stream.read(&mut buffer[start..]).await,
+            Self::Tls(stream) => stream.read(&mut buffer[start..]).await,
+        };
+        match result {
+            Ok(read) => {
+                buffer.truncate(start + read);
+                Ok(read)
             }
-            Self::Tls(stream) => {
-                // TlsSession exposes an initialised plaintext slice rather
-                // than a read_buf operation. Avoid a second staging buffer.
-                let start = buffer.len();
-                buffer.resize(start + READ_CHUNK, 0);
-                match stream.read(&mut buffer[start..]).await {
-                    Ok(read) => {
-                        buffer.truncate(start + read);
-                        Ok(read)
-                    }
-                    Err(error) => {
-                        buffer.truncate(start);
-                        Err(Error::Io(error.to_string()))
-                    }
-                }
+            Err(error) => {
+                buffer.truncate(start);
+                Err(Error::Io(error.to_string()))
             }
         }
     }

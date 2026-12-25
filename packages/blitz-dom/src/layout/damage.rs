@@ -557,6 +557,18 @@ impl HoistedPaintChildren {
         self.negative_z_count = self.children.iter().take_while(|c| c.z_index < 0).count() as u32;
     }
 
+    /// Sort hoisted children by ascending `z-index`, breaking ties by DOM tree
+    /// order so hoisted `position: fixed` boxes inserted after their siblings
+    /// still paint and hit-test in CSS stacking order.
+    pub fn sort_with_doc(&mut self, doc: &BaseDocument) {
+        self.children.sort_by(|a, b| {
+            a.z_index
+                .cmp(&b.z_index)
+                .then_with(|| doc.compare_paint_tree_order(a.node_id, b.node_id))
+        });
+        self.negative_z_count = self.children.iter().take_while(|c| c.z_index < 0).count() as u32;
+    }
+
     pub fn neg_z_range(&self) -> Range<usize> {
         0..(self.negative_z_count as usize)
     }
@@ -1107,7 +1119,7 @@ impl BaseDocument {
                 .children
                 .extend(stacking_context.children.iter().cloned());
         } else {
-            stacking_context.sort();
+            stacking_context.sort_with_doc(self);
             stacking_context.compute_content_size(self);
             if stacking_context
                 .children
@@ -1196,7 +1208,7 @@ impl BaseDocument {
             context.children.push(hoisted);
         }
         let mut context = self.nodes[host].stacking_context.take().unwrap();
-        context.sort();
+        context.sort_with_doc(self);
         context.compute_content_size(self);
         self.nodes[host].stacking_context = Some(context);
 
