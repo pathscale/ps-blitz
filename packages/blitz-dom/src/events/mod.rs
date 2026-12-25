@@ -107,10 +107,20 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
     mut dispatch_event: F,
 ) {
     let target_node_id = event.target;
+    // Match blitz-paint's transformed origin (including ancestor CSS transforms
+    // and position:fixed placement) when translating pointer coordinates into
+    // subdocuments such as iframes.
+    let transformed_pos = doc.get_client_bounding_rect(target_node_id).map(|rect| {
+        let scroll = doc.viewport_scroll();
+        Point {
+            x: (rect.x + scroll.x) as f32,
+            y: (rect.y + scroll.y) as f32,
+        }
+    });
     let Some(node) = doc.get_node_mut(target_node_id) else {
         return;
     };
-    let pos = node.absolute_position(0.0, 0.0);
+    let pos = transformed_pos.unwrap_or_else(|| node.absolute_position(0.0, 0.0));
     let layout = *node.final_layout();
     let content_pos = Point {
         x: pos.x + layout.border.left + layout.padding.left,
