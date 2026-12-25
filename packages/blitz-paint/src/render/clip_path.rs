@@ -9,7 +9,7 @@ use style::values::generics::basic_shape::{
 };
 use style::values::generics::position::{GenericPosition, GenericPositionOrAuto};
 
-impl ElementCx<'_, '_> {
+impl ElementCx<'_, '_, '_> {
     /// Compute the clip-path BezPath (if any) for this element.
     /// Returns `None` if clip-path is `none` or unsupported.
     pub(super) fn clip_path_shape(&self) -> Option<BezPath> {

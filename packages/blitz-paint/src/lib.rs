@@ -10,6 +10,7 @@ mod gradient;
 mod kurbo_css;
 mod layers;
 mod render;
+mod scene_replay;
 
 pub use layers::{LayerSite, SceneLayerCounts, latest_scene_layers};
 mod sizing;

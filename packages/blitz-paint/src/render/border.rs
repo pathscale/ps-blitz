@@ -144,10 +144,15 @@ fn sample_points_along_path(path: &BezPath, spacing: f64, count: usize) -> Vec<P
     points
 }
 
-impl ElementCx<'_, '_> {
+impl ElementCx<'_, '_, '_> {
     /// Draw all borders for a node
     pub(crate) fn draw_border(&self, scene: &mut impl PaintScene) {
-        let style = &*self.style;
+        let bw = self.frame.border_width;
+        if bw.x0 <= 0.0 && bw.y0 <= 0.0 && bw.x1 <= 0.0 && bw.y1 <= 0.0 {
+            return;
+        }
+
+        let style = self.style;
         let border = style.get_border();
         let current_color = style.clone_color();
 
@@ -235,6 +240,9 @@ impl ElementCx<'_, '_> {
         let mut borders: SmallVec<[(Color, BezPath); 8]> = SmallVec::new();
 
         for &edge in &[Edge::Top, Edge::Right, Edge::Bottom, Edge::Left] {
+            if self.edge_width(edge) <= 0.0 {
+                continue;
+            }
             let (color, edge_style) = match edge {
                 Edge::Top => (&border.border_top_color, border.border_top_style),
                 Edge::Right => (&border.border_right_color, border.border_right_style),
@@ -611,16 +619,17 @@ impl ElementCx<'_, '_> {
     pub(crate) fn draw_outline(&self, scene: &mut impl PaintScene) {
         let outline = self.style.get_outline();
 
+        let style = match outline.outline_style {
+            OutlineStyle::Auto => return,
+            OutlineStyle::BorderStyle(BorderStyle::None | BorderStyle::Hidden) => return,
+            OutlineStyle::BorderStyle(style) => style,
+        };
+
         let current_color = self.style.clone_color();
         let color = outline
             .outline_color
             .resolve_to_absolute(&current_color)
             .as_srgb_color();
-
-        let style = match outline.outline_style {
-            OutlineStyle::Auto => return,
-            OutlineStyle::BorderStyle(style) => style,
-        };
 
         let path = match style {
             BorderStyle::None | BorderStyle::Hidden => return,

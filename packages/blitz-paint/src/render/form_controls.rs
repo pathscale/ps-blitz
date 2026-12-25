@@ -7,7 +7,7 @@ use peniko::Fill;
 use style::dom::TElement as _;
 use style::values::computed::Appearance;
 
-impl ElementCx<'_, '_> {
+impl ElementCx<'_, '_, '_> {
     pub(super) fn draw_input(&self, scene: &mut impl PaintScene) {
         if self.node.local_name() != "input" {
             return;

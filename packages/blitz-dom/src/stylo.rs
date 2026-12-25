@@ -217,6 +217,7 @@ impl crate::document::BaseDocument {
 
         if style_traversed {
             self.style_revision = self.style_revision.wrapping_add(1);
+            self.layout_clean = false;
         }
 
         for opaque in self.snapshots.keys() {

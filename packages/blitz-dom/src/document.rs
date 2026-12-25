@@ -391,6 +391,10 @@ pub struct BaseDocument {
     pub(crate) abspos_written: HashSet<NodeId>,
     pub(crate) abspos_candidates_dirty: bool,
     pub(crate) abspos_layout_dirty: bool,
+    /// True after a completed incremental `resolve` when nothing in this
+    /// document has changed since. Lets an idle parent document skip full-tree
+    /// layout walks while still resolving animating subdocuments.
+    pub(crate) layout_clean: bool,
     /// Whether the normal root layout missed its PerformLayout cache.
     pub(crate) abspos_normal_layout: bool,
 
@@ -794,6 +798,7 @@ impl BaseDocument {
             abspos_written: HashSet::new(),
             abspos_candidates_dirty: true,
             abspos_layout_dirty: true,
+            layout_clean: false,
             abspos_normal_layout: false,
             fixed_nodes: Vec::new(),
             fixed_scroll_offset: crate::Point::ZERO,
@@ -1047,6 +1052,7 @@ impl BaseDocument {
     }
 
     pub fn mutate<'doc>(&'doc mut self) -> DocumentMutator<'doc> {
+        self.layout_clean = false;
         DocumentMutator::new(self)
     }
 
@@ -1598,6 +1604,7 @@ impl BaseDocument {
         );
 
         // Host needs its box tree rebuilt to account for the shadow tree.
+        self.layout_clean = false;
         self.nodes[host_id].insert_damage(ALL_DAMAGE);
         self.nodes[host_id].mark_ancestors_dirty();
 
@@ -1749,6 +1756,7 @@ impl BaseDocument {
     /// there is no previous frame to compare against.
     pub fn set_paint_damage_tracking(&mut self, enabled: bool) {
         self.paint_damage.set_enabled(enabled);
+        self.layout_clean = false;
     }
 
     /// Whether [`set_paint_damage_tracking`](Self::set_paint_damage_tracking) is on.
@@ -3080,6 +3088,7 @@ impl BaseDocument {
     }
 
     pub fn handle_message(&mut self, msg: DocumentEvent) {
+        self.layout_clean = false;
         match msg {
             DocumentEvent::ResourceLoad(resource) => self.load_resource(resource),
             DocumentEvent::NavigateIframe { node_id, url } => self.navigate_iframe(node_id, url),
@@ -3146,6 +3155,7 @@ impl BaseDocument {
     }
 
     pub fn load_resource(&mut self, res: ResourceLoadResponse) {
+        self.layout_clean = false;
         self.pending_critical_resources.remove(&res.request_id);
 
         let resource = match res.result {
@@ -3921,6 +3931,7 @@ impl BaseDocument {
     /// Enables or disables incremental layout for this document.
     pub fn set_incremental_layout(&mut self, enabled: bool) {
         self.incremental_layout = enabled;
+        self.layout_clean = false;
     }
 
     pub fn devtools(&self) -> &DevtoolSettings {
@@ -4077,6 +4088,7 @@ impl BaseDocument {
 
     /// Update the device and reset the stylist to process the new size
     pub fn set_stylist_device(&mut self, device: Device) {
+        self.layout_clean = false;
         self.viewport_generation = self.viewport_generation.wrapping_add(1);
         // Viewport units become pixels at cascade time, from this device.
         // Compare before `device` is moved into the stylist.
@@ -4238,6 +4250,7 @@ impl BaseDocument {
     ) -> bool {
         let has_changed = self.scroll_node_by_inner(node_id, x, y, dispatch_event);
         if has_changed {
+            self.layout_clean = false;
             self.resolve_positioned_scroll();
         }
         has_changed
@@ -4439,6 +4452,7 @@ impl BaseDocument {
 
         let has_changed = self.viewport_scroll != initial;
         if has_changed {
+            self.layout_clean = false;
             // The viewport is the scrollport a page-level sticky box is held
             // against, and the containing block a fixed box is pinned to, so
             // both move with this and not with the next relayout. See
@@ -4467,6 +4481,9 @@ impl BaseDocument {
     }
 
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
+        if self.viewport_scroll != scroll {
+            self.layout_clean = false;
+        }
         self.viewport_scroll = scroll;
     }
 

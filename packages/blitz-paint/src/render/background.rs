@@ -126,19 +126,18 @@ impl<'a> ImageLayerStyles<'a> {
     }
 }
 
-impl ElementCx<'_, '_> {
+impl ElementCx<'_, '_, '_> {
     pub(super) fn draw_background(&self, scene: &mut impl PaintScene) {
         let bg_styles = &self.style.get_background();
         let image_data = &self.element.background_images;
         let layer_count = bg_styles.background_image.0.len();
 
-        // The background color is clipped by the clip of the last layer in the list
+        // The background color is clipped by the clip of the last layer in the list.
+        // Check alpha before constructing any BezPath, and fill a plain Rect when
+        // there is no border-radius.
         let background_clip: BoxModelBox =
             (*get_cyclic(&bg_styles.background_clip.0, layer_count - 1)).into();
-        let background_clip_path = self.box_path(background_clip);
-
-        // Draw background color (if any)
-        self.draw_solid_bg(scene, &background_clip_path);
+        self.draw_solid_bg(scene, background_clip);
 
         for idx in (0..layer_count).rev() {
             let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
@@ -277,7 +276,7 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_solid_bg(&self, scene: &mut impl PaintScene, shape: &BezPath) {
+    fn draw_solid_bg(&self, scene: &mut impl PaintScene, background_clip: BoxModelBox) {
         let current_color = self.style.clone_color();
         let background_color = &self.style.get_background().background_color;
         let bg_color = background_color
@@ -285,8 +284,13 @@ impl ElementCx<'_, '_> {
             .as_srgb_color();
 
         if bg_color != Color::TRANSPARENT {
-            // Fill the color
-            scene.fill(Fill::NonZero, self.transform, bg_color, None, shape);
+            if self.frame.has_border_radius() {
+                let shape = self.box_path(background_clip);
+                scene.fill(Fill::NonZero, self.transform, bg_color, None, &shape);
+            } else {
+                let rect = self.box_rect(background_clip);
+                scene.fill(Fill::NonZero, self.transform, bg_color, None, &rect);
+            }
         }
     }
 
@@ -346,7 +350,7 @@ impl ElementCx<'_, '_> {
             * kurbo::Affine::translate((bg_pos.x * self.scale, bg_pos.y * self.scale))
             * Affine::scale_non_uniform(x_ratio, y_ratio);
 
-        anyrender_svg::render_svg_tree(scene, &svg.tree, transform);
+        crate::scene_replay::render_svg_tree_cached(scene, &svg.tree, transform);
     }
 
     fn draw_raster_image_layer(&self, scene: &mut impl PaintScene, layer: &ImageLayerStyles) {

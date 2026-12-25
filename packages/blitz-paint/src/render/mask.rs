@@ -35,7 +35,7 @@ use tracing::warn;
 /// element's own content.
 const ALMOST_OPAQUE: f32 = 1.0 - f32::EPSILON;
 
-impl ElementCx<'_, '_> {
+impl ElementCx<'_, '_, '_> {
     /// Whether the element has any CSS `mask-image` layers
     pub(super) fn has_css_mask(&self) -> bool {
         self.style
