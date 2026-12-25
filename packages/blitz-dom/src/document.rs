@@ -433,6 +433,11 @@ pub struct BaseDocument {
     /// along with them.
     pub(crate) sticky_offsets: HashMap<NodeId, taffy::Point<f32>>,
 
+    /// Last laid-out content-box `(width, height)` for each CSS `@container`
+    /// element (`container-type != normal`), used to trigger a bounded restyle
+    /// pass when a container's size changes.
+    pub(crate) container_sizes: HashMap<NodeId, (f32, f32)>,
+
     /// Stacking contexts holding a hoisted child that an ancestor clips.
     ///
     /// Collected while flushing styles so that `resolve_hoisted_clips` visits
@@ -804,6 +809,7 @@ impl BaseDocument {
             fixed_scroll_offset: crate::Point::ZERO,
             sticky_nodes: Vec::new(),
             sticky_offsets: HashMap::new(),
+            container_sizes: HashMap::new(),
             hoisted_clip_hosts: HashSet::new(),
             hoisted_position_hosts: HashSet::new(),
             id,

@@ -297,6 +297,23 @@ impl BaseDocument {
         }
         #[cfg(target_arch = "wasm32")]
         self.resolve_layout();
+
+        // Bounded single-pass CSS Container Queries (`@container`): if any
+        // `container-type != normal` element got a new content-box size from
+        // layout, restyle its descendants with the real container dimensions
+        // and re-run layout once.
+        if self.update_container_query_sizes() {
+            self.resolve_stylist(current_time_for_animations);
+            if self.incremental_layout {
+                self.propagate_damage_flags(root_node_id, RestyleDamage::empty());
+            }
+            self.resolve_layout_children();
+            self.resolve_deferred_tasks();
+            self.hoist_fixed_position_nodes();
+            self.flush_styles_to_layout(root_node_id);
+            self.resolve_layout();
+        }
+
         self.resolve_sticky_positions();
         self.resolve_fixed_positions();
         self.resolve_hoisted_positions();
@@ -1526,7 +1543,73 @@ impl BaseDocument {
         // containing block. No document-origin cancellation is needed here.
 
         // println!("\n\n");
-        // taffy::print_tree(self, root_node_id)
+        // taffy::print_tree(self, root_element_id)
+    }
+
+    /// Record laid-out content-box sizes for CSS `@container` elements and mark
+    /// any container whose size changed for a subtree restyle.
+    fn update_container_query_sizes(&mut self) -> bool {
+        let mut changed_nodes: Vec<(NodeId, f32, f32)> = Vec::new();
+        for (id, node) in self.nodes.iter() {
+            let is_container = node
+                .primary_styles()
+                .is_some_and(|s| !s.get_box().container_type.is_normal());
+            if !is_container {
+                continue;
+            }
+            let layout = node.final_layout();
+            let w = (layout.size.width
+                - layout.border.left
+                - layout.border.right
+                - layout.padding.left
+                - layout.padding.right)
+                .max(0.0);
+            let h = (layout.size.height
+                - layout.border.top
+                - layout.border.bottom
+                - layout.padding.top
+                - layout.padding.bottom)
+                .max(0.0);
+            let prev = self.container_sizes.get(&id).copied();
+            if prev != Some((w, h)) && (w > 0.0 || h > 0.0) {
+                changed_nodes.push((id, w, h));
+            }
+        }
+        if changed_nodes.is_empty() {
+            return false;
+        }
+        for (id, w, h) in changed_nodes {
+            self.container_sizes.insert(id, (w, h));
+            let children: Vec<NodeId> = self.nodes[id].children.iter().copied().collect();
+            for child_id in children {
+                self.nodes[child_id].set_restyle_hint(
+                    style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
+                );
+            }
+        }
+        true
+    }
+
+    /// Select all text in the currently focused `<input>` / `<textarea>`, if any.
+    pub fn select_all_focused_text_input(&mut self) -> bool {
+        let Some(node_id) = self.focus_node_id else {
+            return false;
+        };
+        let Some(node) = self.nodes.get_mut(node_id) else {
+            return false;
+        };
+        let Some(text_input) = node
+            .element_data_mut()
+            .and_then(|el| el.text_input_data_mut())
+        else {
+            return false;
+        };
+        let mut font_ctx = self.font_ctx.lock().unwrap();
+        let mut driver = text_input.editor.driver(&mut font_ctx, &mut self.layout_ctx);
+        driver.select_all();
+        drop(font_ctx);
+        self.shell_provider.request_redraw();
+        true
     }
 }
 
