@@ -15,10 +15,10 @@ impl ElementCx<'_, '_, '_> {
     pub(super) fn clip_path_shape(&self) -> Option<BezPath> {
         let clip_path = self.style.clone_clip_path();
         match clip_path {
-            ClipPath::None => None,
+            ClipPath::None => self.legacy_clip_rect_shape(),
             ClipPath::Url(_) => {
                 // URL references (e.g. `clip-path: url(#myClip)`) are not yet supported
-                None
+                self.legacy_clip_rect_shape()
             }
             ClipPath::Shape(basic_shape, geometry_box) => {
                 let reference_box = self.resolve_geometry_box(&geometry_box);
@@ -29,6 +29,43 @@ impl ElementCx<'_, '_, '_> {
                 Some(Rect::from(reference_box).into_path(0.1))
             }
         }
+    }
+
+    /// CSS 2.1 `clip: rect(top, right, bottom, left)` for `position: absolute | fixed`.
+    fn legacy_clip_rect_shape(&self) -> Option<BezPath> {
+        use style::computed_values::position::T as Position;
+        use style::values::computed::{ClipRectOrAuto, LengthOrAuto};
+        if !matches!(
+            self.style.get_box().position,
+            Position::Absolute | Position::Fixed
+        ) {
+            return None;
+        }
+        let ClipRectOrAuto::Rect(rect) = self.style.get_effects().clip else {
+            return None;
+        };
+        let width = self.frame.border_box.width() / self.scale;
+        let height = self.frame.border_box.height() / self.scale;
+        let top = match rect.top {
+            LengthOrAuto::LengthPercentage(l) => f64::from(l.px()),
+            LengthOrAuto::Auto => 0.0,
+        };
+        let left = match rect.left {
+            LengthOrAuto::LengthPercentage(l) => f64::from(l.px()),
+            LengthOrAuto::Auto => 0.0,
+        };
+        let right = match rect.right {
+            LengthOrAuto::LengthPercentage(l) => f64::from(l.px()),
+            LengthOrAuto::Auto => width,
+        };
+        let bottom = match rect.bottom {
+            LengthOrAuto::LengthPercentage(l) => f64::from(l.px()),
+            LengthOrAuto::Auto => height,
+        };
+        if right <= left || bottom <= top {
+            return Some(BezPath::new());
+        }
+        Some(Rect::new(left, top, right, bottom).into_path(0.1))
     }
 
     /// Resolve a ShapeGeometryBox to a concrete rectangle (x, y, width, height) in scaled pixels
