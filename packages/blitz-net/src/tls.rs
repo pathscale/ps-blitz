@@ -28,7 +28,13 @@ pub(super) fn default_config() -> Result<Arc<ClientConfig>, Error> {
     }
 }
 
-fn native_roots() -> Result<RootCertStore, String> {
+/// Cached native OS trust anchors, loaded once per process.
+pub fn native_root_store() -> Result<RootCertStore, String> {
+    static ROOTS: OnceLock<Result<RootCertStore, String>> = OnceLock::new();
+    ROOTS.get_or_init(load_native_root_store).clone()
+}
+
+fn load_native_root_store() -> Result<RootCertStore, String> {
     let native = rustls_native_certs::load_native_certs();
     let mut roots = RootCertStore::empty();
     let (accepted, rejected) = roots.add_parsable_certificates(native.certs);
@@ -44,6 +50,15 @@ fn native_roots() -> Result<RootCertStore, String> {
             native.errors.len(),
         );
     }
+    Ok(roots)
+}
+
+fn native_roots() -> Result<RootCertStore, String> {
+    #[cfg_attr(
+        not(all(feature = "sandbox2-witness", debug_assertions)),
+        allow(unused_mut)
+    )]
+    let mut roots = native_root_store()?;
     #[cfg(all(feature = "sandbox2-witness", debug_assertions))]
     crate::chacha_policy::add_witness_roots(&mut roots)?;
     Ok(roots)

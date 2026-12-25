@@ -25,6 +25,8 @@ mod abort;
 mod chacha_policy;
 #[cfg(not(target_arch = "wasm32"))]
 pub use chacha_policy::{certificate_verifier, chacha_provider, prepare_native_tls};
+#[cfg(not(target_arch = "wasm32"))]
+pub use h1::native_root_store;
 mod local_fetch;
 
 #[cfg(not(target_arch = "wasm32"))]
