@@ -697,6 +697,14 @@ impl ElementData {
         }
     }
 
+    #[cfg(feature = "svg")]
+    pub fn svg_tree(&self) -> Option<&Arc<usvg::Tree>> {
+        match self.image_data()? {
+            ImageData::Svg(data) => Some(&data.tree),
+            _ => None,
+        }
+    }
+
     pub fn text_input_data(&self) -> Option<&TextInputData> {
         match &self.special_data {
             SpecialElementData::TextInput(data) => Some(data),

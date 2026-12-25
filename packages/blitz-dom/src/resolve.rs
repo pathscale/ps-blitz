@@ -232,6 +232,17 @@ impl BaseDocument {
 
         self.paint_damage.begin_resolve();
 
+        let skip_document_layout = self.incremental_layout
+            && crate::layout::damage::subtree_skip_enabled()
+            && self.layout_clean
+            && !self.abspos_candidates_dirty
+            && !self.abspos_layout_dirty
+            && self.deferred_construction_nodes.is_empty()
+            && self.restore_scroll.is_none();
+
+        if skip_document_layout {
+            self.paint_damage.end_propagation();
+        } else {
         // Propagate damage flags (from mutation and restyles) up and down the tree
         if self.incremental_layout {
             self.propagate_damage_flags(root_node_id, RestyleDamage::empty());
@@ -360,6 +371,13 @@ impl BaseDocument {
         // restyle is picked up on the next resolve pass; a redraw is requested
         // if the hovered node actually changes.
         self.refresh_hover();
+
+        self.layout_clean = self.incremental_layout
+            && !self.abspos_candidates_dirty
+            && !self.abspos_layout_dirty
+            && self.deferred_construction_nodes.is_empty()
+            && self.restore_scroll.is_none();
+        }
 
         let mut subdoc_animation_pacing = crate::document::AnimationPacing::Idle;
         for &node_id in &self.sub_document_nodes {
@@ -840,12 +858,12 @@ impl BaseDocument {
             sticky: &mut Vec<NodeId>,
             escaped: &mut Option<Vec<crate::layout::abspos::AbsposCandidate>>,
         ) {
-            let children = doc.nodes[node_id].layout_children.borrow().clone();
-            let Some(children) = children else {
+            let children_ref = doc.nodes[node_id].layout_children.borrow();
+            let Some(children) = children_ref.as_deref() else {
                 return;
             };
 
-            for child_id in children {
+            for &child_id in children {
                 let Some(child) = doc.nodes.get(child_id) else {
                     continue;
                 };

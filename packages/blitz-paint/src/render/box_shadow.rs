@@ -20,7 +20,7 @@ fn is_visible_alpha(alpha: f32) -> bool {
     alpha * 255.0 >= 0.5
 }
 
-impl ElementCx<'_, '_> {
+impl ElementCx<'_, '_, '_> {
     pub(super) fn draw_outset_box_shadow(&self, scene: &mut impl PaintScene) {
         let box_shadow = &self.style.get_effects().box_shadow.0;
         let current_color = self.style.clone_color();
@@ -82,13 +82,19 @@ impl ElementCx<'_, '_> {
             .reduce(|prev, rect| prev.union(rect))
             .expect("outset shadow checked above");
 
+        let shadow_clip = if needs_clip {
+            self.frame.shadow_clip(max_shadow_rect)
+        } else {
+            kurbo::BezPath::new()
+        };
+
         self.context.layer_manager.maybe_with_layer(
             scene,
             LayerSite::OutsetShadow,
             needs_clip,
             1.0,
             self.transform,
-            &self.frame.shadow_clip(max_shadow_rect),
+            &shadow_clip,
             None,
             None,
             |scene| {

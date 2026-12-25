@@ -43,7 +43,7 @@ pub(crate) const ALL_DAMAGE: RestyleDamage =
 /// can be run both ways settles "is it the skip?" in two launches instead of
 /// a rebuild, which is what it was worth the day tab switching felt wrong;
 /// the answer then was no, and having the answer cheaply was the point.
-fn subtree_skip_enabled() -> bool {
+pub(crate) fn subtree_skip_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("BLITZ_SUBTREE_SKIP").as_deref() != Ok("0"))
 }
@@ -54,6 +54,7 @@ impl BaseDocument {
     /// Follow the layout tree, including anonymous blocks. Clearing only the
     /// changed node lets a cached ancestor return without visiting it.
     pub(crate) fn invalidate_layout_ancestors(&mut self, node_id: NodeId) {
+        self.layout_clean = false;
         self.abspos_layout_dirty = true;
         let mut current = Some(node_id);
         while let Some(id) = current {
@@ -102,30 +103,33 @@ impl BaseDocument {
         // nodes compare against the style this pass last saw instead.
         let style_changed = {
             let node = &mut self.nodes[node_id];
-            let current = node.primary_styles().map(|style| (*style).clone());
-            if node.style_source_opt().is_some() {
-                match (current.as_ref(), node.style_source_opt()) {
-                    (Some(current), Some(cached)) => !ServoArc::ptr_eq(current, cached),
-                    (None, None) => false,
-                    _ => true,
+            if let Some(cached) = node.style_source_opt() {
+                match node.primary_styles() {
+                    Some(current) => !ServoArc::ptr_eq(&current, cached),
+                    None => true,
                 }
-            } else if let Some(element) = node.element_data_mut() {
-                let changed = match (current.as_ref(), element.unflushed_style_seen.as_ref()) {
-                    (Some(current), Some(seen)) => !ServoArc::ptr_eq(current, seen),
-                    (None, None) => false,
-                    _ => true,
-                };
-                element.unflushed_style_seen = current;
-                changed
             } else {
-                current.is_some()
+                let current = node.primary_styles().map(|style| (*style).clone());
+                if let Some(element) = node.element_data_mut() {
+                    let changed = match (current.as_ref(), element.unflushed_style_seen.as_ref()) {
+                        (Some(current), Some(seen)) => !ServoArc::ptr_eq(current, seen),
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if changed {
+                        element.unflushed_style_seen = current;
+                    }
+                    changed
+                } else {
+                    current.is_some()
+                }
             }
         };
         // SVG computed values can change the serialized image without
         // changing a taffy box. Rebuild the image and geometry together.
         #[cfg(feature = "svg")]
-        if super::svg_geometry::is_svg(&self.nodes[node_id])
-            && (style_changed || !damage.is_empty())
+        if (style_changed || !damage.is_empty())
+            && super::svg_geometry::is_svg(&self.nodes[node_id])
         {
             damage.insert(CONSTRUCT_BOX);
         }
@@ -592,6 +596,7 @@ impl HoistedPaintChildren {
 
 impl BaseDocument {
     pub(crate) fn invalidate_inline_contexts(&mut self) {
+        self.layout_clean = false;
         let scale = self.viewport.scale();
 
         let font_ctx = &self.font_ctx;
@@ -756,10 +761,6 @@ impl BaseDocument {
         let mut new_stacking_context: HoistedPaintChildren = HoistedPaintChildren::new();
         let stacking_context = &mut new_stacking_context;
 
-        // Flush background/mask images from style to dedicated storage on the node
-        self.flush_image_layers_from_style(node_id, ImageLayerKind::Background);
-        self.flush_image_layers_from_style(node_id, ImageLayerKind::Mask);
-
         let incremental = self.incremental_layout;
 
         // Skip an untouched subtree outright, rather than walking it to find
@@ -816,6 +817,13 @@ impl BaseDocument {
             && !self.nodes[node_id].subtree_hoists()
         {
             return;
+        }
+
+        // Flush background/mask images from style to dedicated storage on the node
+        // only when styles actually changed or were never flushed.
+        if !incremental || never_flushed || style_changed {
+            self.flush_image_layers_from_style(node_id, ImageLayerKind::Background);
+            self.flush_image_layers_from_style(node_id, ImageLayerKind::Mask);
         }
 
         if style_changed && self.abspos_candidate_ids.contains(&node_id) {

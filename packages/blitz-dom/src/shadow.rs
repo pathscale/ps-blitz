@@ -100,6 +100,10 @@ impl BaseDocument {
     /// path, and a batch of insertions distributes once.
     pub fn compute_flattened_trees(&mut self) {
         let hosts = std::mem::take(&mut self.dirty_shadow_hosts);
+        if hosts.is_empty() {
+            return;
+        }
+        self.layout_clean = false;
 
         // Clear the previous reverse edges for the whole batch before
         // assigning any host. A slottable may have moved between dirty hosts;

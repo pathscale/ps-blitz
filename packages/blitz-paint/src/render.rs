@@ -29,7 +29,6 @@ use style::{
     dom::TElement,
     properties::{
         ComputedValues, generated::longhands::visibility::computed_value::T as StyloVisibility,
-        style_structs::Font,
     },
     values::{
         computed::{CSSPixelLength, Overflow},
@@ -355,18 +354,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // TODO: account for overflow_x vs overflow_y
         let overflow_x = styles.get_box().overflow_x;
         let overflow_y = styles.get_box().overflow_y;
-        let is_image = node
-            .element_data()
-            .and_then(|e| e.raster_image_data())
-            .is_some();
-        let is_sub_doc = node
-            .element_data()
-            .and_then(|el| el.sub_doc_data())
-            .is_some();
-        let is_text_input = node
-            .element_data()
-            .and_then(|el| el.text_input_data())
-            .is_some();
+        let Some(element) = node.element_data() else {
+            return;
+        };
+        let is_image = element.raster_image_data().is_some();
+        let is_sub_doc = element.sub_doc_data().is_some();
+        let is_text_input = element.text_input_data().is_some();
         // The root element's overflow is propagated to the viewport (which is clipped by the
         // window/surface bounds), so the root element must not clip its own overflow.
         let is_root_element = self.root_element_id == Some(node_id);
@@ -458,7 +451,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // Apply CSS transform property (where transforms are 2d)
 
-        let mut cx = self.element_cx(node, *node.final_layout(), transform, custom_widget_scene);
+        let mut cx = self.element_cx(
+            node,
+            element,
+            &**styles,
+            *node.final_layout(),
+            transform,
+            custom_widget_scene,
+        );
 
         // A clip that clips nothing still costs a full layer.
         //
@@ -627,11 +627,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         cx.draw_border(scene);
                         cx.stroke_devtools(scene);
 
-                        // TODO: allow layers with opacity to be unclipped (overflow: visible)
-                        let clip = if is_text_input {
-                            &cx.frame.content_box_path()
+                        // Only allocate the clip BezPath when a clip layer will
+                        // actually be pushed; `BezPath::new` does not allocate.
+                        let clip = if needs_clip_layer {
+                            if is_text_input {
+                                cx.frame.content_box_path()
+                            } else {
+                                cx.frame.padding_box_path()
+                            }
                         } else {
-                            &cx.frame.padding_box_path()
+                            kurbo::BezPath::new()
                         };
 
                         // Clip layer if box requires clipping. Opacity set to 1.0
@@ -641,7 +646,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                             needs_clip_layer,
                             1.0, // opacity
                             cx.transform,
-                            clip,
+                            &clip,
                             None,
                             None,
                             |scene| {
@@ -662,8 +667,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 cx.draw_custom_widget(scene);
                                 cx.draw_sub_document(scene);
                                 cx.draw_input(scene);
-                                cx.draw_text_input_text(scene, content_position);
-                                cx.draw_inline_layout(scene, content_position);
+                                cx.draw_text_input_text(scene, content_position, child_clip_rect);
+                                cx.draw_inline_layout(scene, content_position, child_clip_rect);
                                 cx.draw_marker(scene, content_position);
                                 cx.draw_children(scene, cx.transform, child_clip_rect);
                             },
@@ -735,30 +740,21 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
     }
 
-    fn element_cx(
+    fn element_cx<'style>(
         &'dom self,
         node: &'dom Node,
+        element: &'dom ElementData,
+        style: &'style ComputedValues,
         layout: Layout,
         transform: Affine,
         custom_widget_scene: Option<&'a Scene>,
-    ) -> ElementCx<'dom, 'a> {
-        let style = node
-            .stylo_element_data()
-            .primary_styles()
-            .as_ref()
-            .map(|styles| (*styles).clone())
-            .unwrap_or(
-                ComputedValues::initial_values_with_font_override(Font::initial_values()).to_arc(),
-            );
-
+    ) -> ElementCx<'dom, 'a, 'style> {
         let scale = self.scale;
 
         // todo: maybe cache this so we don't need to constantly be figuring it out
         // It is quite a bit of math to calculate during render/traverse
         // Also! we can cache the bezpaths themselves, saving us a bunch of work
-        let frame = create_css_rect(&style, &layout, scale);
-
-        let element = node.element_data().unwrap();
+        let frame = create_css_rect(style, &layout, scale);
 
         ElementCx {
             context: self,
@@ -769,7 +765,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             element,
             transform,
             #[cfg(feature = "svg")]
-            svg: element.svg_data(),
+            svg: element.svg_tree(),
             text_input: element.text_input_data(),
             list_item: element.list_item_data.as_deref(),
             devtools: self.dom.devtools(),
@@ -806,16 +802,16 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
 }
 
 /// A context of loaded and hot data to draw the element from
-struct ElementCx<'dom, 'a> {
+struct ElementCx<'dom, 'a, 'style> {
     context: &'dom BlitzDomPainter<'dom, 'a>,
     frame: CssBox,
-    style: style::servo_arc::Arc<ComputedValues>,
+    style: &'style ComputedValues,
     scale: f64,
     node: &'dom Node,
     element: &'dom ElementData,
     transform: Affine,
     #[cfg(feature = "svg")]
-    svg: Option<&'dom usvg::Tree>,
+    svg: Option<&'dom Arc<usvg::Tree>>,
     text_input: Option<&'dom TextInputData>,
     list_item: Option<&'dom ListItemLayout>,
     devtools: &'dom DevtoolSettings,
@@ -838,7 +834,7 @@ fn convert_rect(rect: &parley::BoundingBox) -> kurbo::Rect {
     peniko::kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1)
 }
 
-impl ElementCx<'_, '_> {
+impl ElementCx<'_, '_, '_> {
     /// Paint overlay scrollbar thumbs for scroll containers: `overflow:
     /// scroll`, or `auto` when the content overflows (never `hidden`/`clip`,
     /// which scroll only programmatically). Thumbs appear on scroll and fade
@@ -964,7 +960,7 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
+    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point, clip_rect: Rect) {
         if self.node.flags.is_inline_root() {
             let text_layout = self.element
                 .inline_layout_data
@@ -981,15 +977,36 @@ impl ElementCx<'_, '_> {
                 * Affine::translate((pos.x * self.scale, pos.y * self.scale))
                 * Affine::scale(self.scale / layout_scale);
 
+            let y_clip =
+                crate::text::line_y_clip_range(transform, self.context.initial_y, clip_rect);
+
+            // When an inline root contains only plain text children (no inline
+            // elements or ::before/::after pseudo-elements), every glyph run
+            // belongs to the root itself, so `draw_inline_backgrounds` would be
+            // a no-op and we can skip the extra pass over all lines.
+            let is_plain_text_root = self.node.before().is_none()
+                && self.node.after().is_none()
+                && self.node.layout_dom_children().iter().all(|&child_id| {
+                    matches!(
+                        self.context.dom.get_node(child_id).map(|n| &n.data),
+                        Some(NodeData::Text(_))
+                    )
+                });
+
             // Render inline element backgrounds (e.g. `<span style="background: ...">`)
             // behind the text and selection highlight.
-            crate::text::draw_inline_backgrounds(
-                scene,
-                text_layout.layout.lines(),
-                self.context.dom,
-                transform,
-                self.node.id,
-            );
+            let has_inline_text_shadow = if is_plain_text_root {
+                false
+            } else {
+                crate::text::draw_inline_backgrounds(
+                    scene,
+                    text_layout.layout.lines(),
+                    self.context.dom,
+                    transform,
+                    self.node.id,
+                    y_clip,
+                )
+            };
 
             // Render text selection highlight (if any) using cached selection ranges
             if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
@@ -1002,6 +1019,9 @@ impl ElementCx<'_, '_> {
                 );
             }
 
+            let has_text_shadow =
+                has_inline_text_shadow || crate::text::has_unblurred_text_shadow(self.style);
+
             // Render text
             crate::text::stroke_text(
                 scene,
@@ -1009,11 +1029,14 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 layout_scale,
+                has_text_shadow,
+                Some((self.node.id, self.style)),
+                y_clip,
             );
         }
     }
 
-    fn draw_text_input_text(&self, scene: &mut impl PaintScene, pos: Point) {
+    fn draw_text_input_text(&self, scene: &mut impl PaintScene, pos: Point, clip_rect: Rect) {
         // Render the text in text inputs
         if let Some(input_data) = self.text_input {
             // For single-line inputs, add an offset to vertically center the text input layout
@@ -1085,6 +1108,9 @@ impl ElementCx<'_, '_> {
             };
             let layout_scale = layout.scale() as f64;
             let text_transform = transform * Affine::scale(self.scale / layout_scale);
+            let y_clip =
+                crate::text::line_y_clip_range(text_transform, self.context.initial_y, clip_rect);
+            let has_text_shadow = crate::text::has_unblurred_text_shadow(self.style);
             crate::text::stroke_text_with_alpha(
                 scene,
                 layout.lines(),
@@ -1092,6 +1118,9 @@ impl ElementCx<'_, '_> {
                 text_transform,
                 layout_scale,
                 if placeholder { 0.55 } else { 1.0 },
+                has_text_shadow,
+                Some((self.node.id, self.style)),
+                y_clip,
             );
         }
     }
@@ -1136,12 +1165,16 @@ impl ElementCx<'_, '_> {
                 * Affine::translate((pos.x * self.scale, pos.y * self.scale))
                 * Affine::scale(self.scale / layout_scale);
 
+            let has_text_shadow = crate::text::has_unblurred_text_shadow(self.style);
             crate::text::stroke_text(
                 scene,
                 layout.lines(),
                 self.context.dom,
                 transform,
                 layout_scale,
+                has_text_shadow,
+                Some((self.node.id, self.style)),
+                None,
             );
         }
     }
@@ -1261,7 +1294,7 @@ impl ElementCx<'_, '_> {
             && self.element.name.local.as_ref() == "svg"
         {
             if let Some(transform) = self.node.svg_content_transform() {
-                anyrender_svg::render_svg_tree(
+                crate::scene_replay::render_svg_tree_cached(
                     scene,
                     svg,
                     self.transform * Affine::scale(self.scale) * transform,
@@ -1309,7 +1342,7 @@ impl ElementCx<'_, '_> {
             .pre_translate(Vec2 { x, y })
             .pre_scale_non_uniform(x_scale, y_scale);
 
-        anyrender_svg::render_svg_tree(scene, svg, transform);
+        crate::scene_replay::render_svg_tree_cached(scene, svg, transform);
     }
 
     fn draw_image(&self, scene: &mut impl PaintScene) {
@@ -1363,8 +1396,7 @@ impl ElementCx<'_, '_> {
             let y = self.frame.content_box.origin().y;
             let transform = self.transform.then_translate(Vec2 { x, y });
 
-            // TODO: eliminate clone
-            scene.append_scene(widget_scene.clone(), transform);
+            crate::scene_replay::replay_scene(scene, widget_scene, transform);
         }
     }
 
@@ -1412,7 +1444,7 @@ impl ElementCx<'_, '_> {
         }
     }
 }
-impl<'dom, 'a> std::ops::Deref for ElementCx<'dom, 'a> {
+impl<'dom, 'a> std::ops::Deref for ElementCx<'dom, 'a, '_> {
     type Target = BlitzDomPainter<'dom, 'a>;
     fn deref(&self) -> &Self::Target {
         self.context
