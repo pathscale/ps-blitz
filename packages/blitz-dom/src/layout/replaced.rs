@@ -108,11 +108,12 @@ pub fn replaced_measure_function(
         .min_size
         .maybe_resolve(parent_size, resolve_calc_value)
         .maybe_sub(box_sizing_adjustment);
+    // Replaced elements with `max-width/max-height: none` are not clamped to
+    // `available_space` (e.g., sprite-cropped `img { width: 300%; height: 300% }`
+    // inside a fixed `overflow: hidden` container).
     let max_size = style
         .max_size
         .maybe_resolve(basis_for_max_and_preferred, resolve_calc_value)
-        .or(available_space.into_options())
-        .maybe_min(available_space.into_options())
         .maybe_max(min_size)
         .maybe_sub(box_sizing_adjustment);
 
