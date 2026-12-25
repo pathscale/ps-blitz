@@ -1383,7 +1383,25 @@ impl<'a> TElement for BlitzNode<'a> {
         &self,
         _display: &style::values::specified::Display,
     ) -> euclid::default::Size2D<Option<app_units::Au>> {
-        // FIXME: Implement container queries. For now this effectively disables them without panicking.
+        let layout = self.final_layout();
+        if layout.size.width > 0.0 || layout.size.height > 0.0 {
+            let w = (layout.size.width
+                - layout.border.left
+                - layout.border.right
+                - layout.padding.left
+                - layout.padding.right)
+                .max(0.0);
+            let h = (layout.size.height
+                - layout.border.top
+                - layout.border.bottom
+                - layout.padding.top
+                - layout.padding.bottom)
+                .max(0.0);
+            return euclid::default::Size2D::new(
+                Some(app_units::Au::from_f32_px(w)),
+                Some(app_units::Au::from_f32_px(h)),
+            );
+        }
         Default::default()
     }
 
