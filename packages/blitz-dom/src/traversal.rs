@@ -504,6 +504,72 @@ impl BaseDocument {
         Ordering::Equal
     }
 
+    /// Compare two nodes in DOM paint tree order without assuming they share a
+    /// live root. Used to break `z-index` ties in `HoistedPaintChildren` so
+    /// hoisted `position: fixed` boxes stay ordered with their DOM siblings.
+    pub(crate) fn compare_paint_tree_order(&self, node_a: NodeId, node_b: NodeId) -> Ordering {
+        if node_a == node_b {
+            return Ordering::Equal;
+        }
+        if !self.nodes.contains_key(node_a) || !self.nodes.contains_key(node_b) {
+            return Ordering::Equal;
+        }
+
+        let chain_a = self.ancestor_chain_from_root(node_a);
+        let chain_b = self.ancestor_chain_from_root(node_b);
+
+        let mut common_depth = 0;
+        for (a, b) in chain_a.iter().zip(chain_b.iter()) {
+            if a != b {
+                break;
+            }
+            common_depth += 1;
+        }
+
+        if common_depth == 0 {
+            return Ordering::Equal;
+        }
+        if common_depth == chain_a.len() {
+            return Ordering::Less;
+        }
+        if common_depth == chain_b.len() {
+            return Ordering::Greater;
+        }
+
+        let divergent_a = chain_a[common_depth];
+        let divergent_b = chain_b[common_depth];
+        let parent = &self.nodes[chain_a[common_depth - 1]];
+
+        if let Some(before) = parent.element_data().and_then(|el| el.before) {
+            if before == divergent_a {
+                return Ordering::Less;
+            }
+            if before == divergent_b {
+                return Ordering::Greater;
+            }
+        }
+
+        for &child_id in &parent.children {
+            if child_id == divergent_a {
+                return Ordering::Less;
+            }
+            if child_id == divergent_b {
+                return Ordering::Greater;
+            }
+        }
+
+        if let Some(after) = parent.element_data().and_then(|el| el.after) {
+            if after == divergent_a {
+                return Ordering::Greater;
+            }
+            if after == divergent_b {
+                return Ordering::Less;
+            }
+        }
+
+        Ordering::Equal
+    }
+
     /// Build ancestor chain from root to node (inclusive), ordered [root, ..., node].
     fn ancestor_chain_from_root(&self, node_id: NodeId) -> Vec<NodeId> {
         let mut ancestors = Vec::with_capacity(16);
