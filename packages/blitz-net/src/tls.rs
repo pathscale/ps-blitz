@@ -343,7 +343,41 @@ pub(super) async fn resolve_addresses(
         let host = origin.host.clone();
         let port = origin.port;
         let result = nagoya::spawn(async move {
-            nagoya::net::resolve(&host, port).map_err(|error| Error::Dns(error.to_string()))
+            #[cfg(target_os = "macos")]
+            {
+                use std::net::{SocketAddr, ToSocketAddrs};
+                match (&*host, port).to_socket_addrs() {
+                    Ok(addrs) => {
+                        let resolved: Vec<nagoya::reactor::socket::Addr> = addrs
+                            .map(|sa| match sa {
+                                SocketAddr::V4(v4) => {
+                                    nagoya::reactor::socket::Addr::V4(v4.ip().octets(), v4.port())
+                                }
+                                SocketAddr::V6(v6) => {
+                                    if v6.scope_id() != 0 {
+                                        nagoya::reactor::socket::Addr::V6Scoped(
+                                            v6.ip().octets(),
+                                            v6.port(),
+                                            v6.scope_id(),
+                                        )
+                                    } else {
+                                        nagoya::reactor::socket::Addr::V6(
+                                            v6.ip().octets(),
+                                            v6.port(),
+                                        )
+                                    }
+                                }
+                            })
+                            .collect();
+                        Ok(resolved)
+                    }
+                    Err(error) => Err(Error::Dns(error.to_string())),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                nagoya::net::resolve(&host, port).map_err(|error| Error::Dns(error.to_string()))
+            }
         })
         .await
         .ok_or_else(|| Error::Dns("resolver task was cancelled".to_owned()))?;
