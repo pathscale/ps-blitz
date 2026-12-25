@@ -20,7 +20,8 @@ mod pool;
 mod tls;
 
 pub use tls::{
-    ConnectOverride, HostStats, connection_stats, parse_connect_overrides, set_connect_overrides,
+    ConnectOverride, HostStats, connection_stats, native_root_store, parse_connect_overrides,
+    set_connect_overrides,
 };
 
 pub(super) fn prepare_native_tls() -> Result<(), String> {
