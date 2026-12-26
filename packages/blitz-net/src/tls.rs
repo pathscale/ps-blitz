@@ -297,6 +297,255 @@ fn connect_override(origin: &Origin) -> Option<nagoya::reactor::socket::Addr> {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn is_public_dns_candidate(host: &str) -> bool {
+    if !host.contains('.') || host.ends_with(".local") || host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    host.parse::<std::net::IpAddr>().is_err()
+}
+
+#[cfg(target_os = "macos")]
+fn encode_dns_a_query(host: &str, txid: u16) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(&txid.to_be_bytes());
+    buf.extend_from_slice(&[0x01, 0x00]); // RD=1 (standard recursive query)
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+    buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+    for label in host.trim_end_matches('.').split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        buf.push(bytes.len() as u8);
+        buf.extend_from_slice(bytes);
+    }
+    buf.push(0); // root label
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+    Some(buf)
+}
+
+#[cfg(target_os = "macos")]
+fn skip_dns_name(packet: &[u8], mut offset: usize) -> Option<usize> {
+    let mut jumps = 0u8;
+    while offset < packet.len() {
+        let len = packet[offset];
+        if len == 0 {
+            return Some(offset + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            return (offset + 2 <= packet.len()).then_some(offset + 2);
+        }
+        if len & 0xC0 != 0 || jumps > 32 {
+            return None;
+        }
+        offset = offset.checked_add(1 + usize::from(len))?;
+        jumps += 1;
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn parse_dns_a_response(
+    packet: &[u8],
+    txid: u16,
+    port: u16,
+) -> Option<Vec<nagoya::reactor::socket::Addr>> {
+    if packet.len() < 12 {
+        return None;
+    }
+    if u16::from_be_bytes([packet[0], packet[1]]) != txid {
+        return None;
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    // Must be a response (QR=1) with RCODE=0 (NoError) and not truncated (TC=0).
+    if (flags & 0x8000) == 0 || (flags & 0x0200) != 0 || (flags & 0x000F) != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]);
+    if ancount == 0 {
+        return None;
+    }
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        offset = skip_dns_name(packet, offset)?;
+        offset = offset.checked_add(4)?;
+        if offset > packet.len() {
+            return None;
+        }
+    }
+    let mut out = Vec::new();
+    for _ in 0..ancount {
+        offset = skip_dns_name(packet, offset)?;
+        if offset + 10 > packet.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+        let rclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+        let rdlength = usize::from(u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]));
+        offset += 10;
+        if offset + rdlength > packet.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlength == 4 {
+            out.push(nagoya::reactor::socket::Addr::V4(
+                [
+                    packet[offset],
+                    packet[offset + 1],
+                    packet[offset + 2],
+                    packet[offset + 3],
+                ],
+                port,
+            ));
+        }
+        offset += rdlength;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(target_os = "macos")]
+fn query_public_dns_udp(
+    server: std::net::SocketAddr,
+    host: &str,
+    port: u16,
+    txid: u16,
+) -> Option<Vec<nagoya::reactor::socket::Addr>> {
+    let query = encode_dns_a_query(host, txid)?;
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_millis(1200)))
+        .ok()?;
+    socket.send_to(&query, server).ok()?;
+    let mut reply = [0u8; 512];
+    let (len, from) = socket.recv_from(&mut reply).ok()?;
+    if from != server {
+        return None;
+    }
+    parse_dns_a_response(&reply[..len], txid, port)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_raced(
+    host: &str,
+    port: u16,
+) -> Result<Vec<nagoya::reactor::socket::Addr>, Error> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+    use std::sync::Condvar;
+
+    let system_lookup = |h: &str, p: u16| -> Result<Vec<nagoya::reactor::socket::Addr>, Error> {
+        match (h, p).to_socket_addrs() {
+            Ok(addrs) => Ok(addrs
+                .map(|sa| match sa {
+                    SocketAddr::V4(v4) => {
+                        nagoya::reactor::socket::Addr::V4(v4.ip().octets(), v4.port())
+                    }
+                    SocketAddr::V6(v6) => {
+                        if v6.scope_id() != 0 {
+                            nagoya::reactor::socket::Addr::V6Scoped(
+                                v6.ip().octets(),
+                                v6.port(),
+                                v6.scope_id(),
+                            )
+                        } else {
+                            nagoya::reactor::socket::Addr::V6(v6.ip().octets(), v6.port())
+                        }
+                    }
+                })
+                .collect()),
+            Err(error) => Err(Error::Dns(error.to_string())),
+        }
+    };
+
+    if !is_public_dns_candidate(host) {
+        return system_lookup(host, port);
+    }
+
+    // Race system DNS against Cloudflare (1.1.1.1) and Google (8.8.8.8) public
+    // anycast resolvers concurrently; first non-empty answer wins. Only public
+    // IPs are contacted directly so macOS Local Network TCC is never triggered.
+    struct RaceState {
+        winner: Option<Vec<nagoya::reactor::socket::Addr>>,
+        system_err: Option<Error>,
+        finished: usize,
+    }
+    let state = Arc::new((
+        Mutex::new(RaceState {
+            winner: None,
+            system_err: None,
+            finished: 0,
+        }),
+        Condvar::new(),
+    ));
+    let total_racers = 3usize;
+    static TXID: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0x4100);
+
+    // Racer 1: macOS system resolver (instant when mDNSResponder cache is warm).
+    {
+        let state = Arc::clone(&state);
+        let host = host.to_owned();
+        std::thread::spawn(move || {
+            let res = system_lookup(&host, port);
+            let (lock, cv) = &*state;
+            if let Ok(mut guard) = lock.lock() {
+                match res {
+                    Ok(addrs) if !addrs.is_empty() && guard.winner.is_none() => {
+                        guard.winner = Some(addrs);
+                    }
+                    Err(err) => {
+                        guard.system_err = Some(err);
+                    }
+                    _ => {}
+                }
+                guard.finished += 1;
+                cv.notify_all();
+            }
+        });
+    }
+
+    // Racers 2 & 3: Public UDP DNS (1.1.1.1:53 and 8.8.8.8:53).
+    for ip in [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)] {
+        let state = Arc::clone(&state);
+        let host = host.to_owned();
+        let txid = TXID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let server = SocketAddr::new(IpAddr::V4(ip), 53);
+            let res = query_public_dns_udp(server, &host, port, txid);
+            let (lock, cv) = &*state;
+            if let Ok(mut guard) = lock.lock() {
+                if let Some(addrs) = res
+                    && !addrs.is_empty()
+                    && guard.winner.is_none()
+                {
+                    guard.winner = Some(addrs);
+                }
+                guard.finished += 1;
+                cv.notify_all();
+            }
+        });
+    }
+
+    let (lock, cv) = &*state;
+    let mut guard = lock
+        .lock()
+        .map_err(|_| Error::Dns("dns race mutex poisoned".to_owned()))?;
+    while guard.winner.is_none() && guard.finished < total_racers {
+        guard = cv
+            .wait(guard)
+            .map_err(|_| Error::Dns("dns race condvar poisoned".to_owned()))?;
+    }
+    if let Some(addrs) = guard.winner.take() {
+        Ok(addrs)
+    } else if let Some(err) = guard.system_err.take() {
+        Err(err)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 pub(super) async fn resolve_addresses(
     origin: &Origin,
     initiator: &blitz_traits::net::Initiator,
@@ -345,34 +594,7 @@ pub(super) async fn resolve_addresses(
         let result = nagoya::spawn(async move {
             #[cfg(target_os = "macos")]
             {
-                use std::net::{SocketAddr, ToSocketAddrs};
-                match (&*host, port).to_socket_addrs() {
-                    Ok(addrs) => {
-                        let resolved: Vec<nagoya::reactor::socket::Addr> = addrs
-                            .map(|sa| match sa {
-                                SocketAddr::V4(v4) => {
-                                    nagoya::reactor::socket::Addr::V4(v4.ip().octets(), v4.port())
-                                }
-                                SocketAddr::V6(v6) => {
-                                    if v6.scope_id() != 0 {
-                                        nagoya::reactor::socket::Addr::V6Scoped(
-                                            v6.ip().octets(),
-                                            v6.port(),
-                                            v6.scope_id(),
-                                        )
-                                    } else {
-                                        nagoya::reactor::socket::Addr::V6(
-                                            v6.ip().octets(),
-                                            v6.port(),
-                                        )
-                                    }
-                                }
-                            })
-                            .collect();
-                        Ok(resolved)
-                    }
-                    Err(error) => Err(Error::Dns(error.to_string())),
-                }
+                resolve_macos_raced(&host, port)
             }
             #[cfg(not(target_os = "macos"))]
             {

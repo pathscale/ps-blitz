@@ -453,7 +453,7 @@ impl H1Client {
         if !headers.contains_key("accept-encoding") && !headers.contains_key("range") {
             headers.insert(
                 "accept-encoding",
-                HeaderValue::from_static("br, gzip, deflate"),
+                HeaderValue::from_static("zstd, br, gzip, deflate"),
             );
         }
 
@@ -967,7 +967,10 @@ fn decode_body(
             .map_err(|_| Error::Protocol("invalid Content-Encoding"))?;
         for encoding in value.split(',') {
             let encoding = encoding.trim().to_ascii_lowercase();
-            if !matches!(encoding.as_str(), "identity" | "br" | "gzip" | "deflate") {
+            if !matches!(
+                encoding.as_str(),
+                "identity" | "zstd" | "br" | "gzip" | "deflate"
+            ) {
                 return Err(Error::Protocol("unsupported content coding"));
             }
             encodings.push(encoding);
@@ -980,6 +983,11 @@ fn decode_body(
     for encoding in encodings.iter().rev() {
         body = match encoding.as_str() {
             "identity" => body,
+            "zstd" => {
+                let decoder = ruzstd::decoding::StreamingDecoder::new(body.as_ref())
+                    .map_err(|_| Error::Protocol("invalid zstd stream"))?;
+                bounded_decode(decoder, initiator, &mut high_water)?
+            }
             "br" => bounded_decode(
                 brotli::Decompressor::new(body.as_ref(), 16 * 1024),
                 initiator,
