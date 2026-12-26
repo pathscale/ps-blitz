@@ -1023,6 +1023,20 @@ fn decode_body(
             _ => return Err(Error::Protocol("unsupported content coding")),
         };
     }
+    let used_modern = encodings.iter().any(|e| e == "zstd" || e == "br");
+    if !used_modern
+        && let Some(fallback) = encodings
+            .iter()
+            .rev()
+            .find(|e| *e == "gzip" || *e == "deflate")
+    {
+        let value = if fallback == "gzip" {
+            "gzip"
+        } else {
+            "deflate"
+        };
+        headers.insert("x-blitz-wire-encoding", HeaderValue::from_static(value));
+    }
     // These described the encoded representation, not the returned bytes.
     headers.remove("content-encoding");
     headers.remove("content-length");
