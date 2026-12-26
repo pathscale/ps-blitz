@@ -63,6 +63,13 @@ worktable!(
     }
 );
 
+/// Optional encryption-at-rest provider for [`PrivateCache`].
+pub trait CacheCipher: Send + Sync {
+    fn hash_key(&self, raw_key: &str) -> String;
+    fn encrypt(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String>;
+    fn decrypt(&self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String>;
+}
+
 /// A single-user cache shared by document, subresource and script requests.
 ///
 /// Sharing across profiles is unsupported. Keep one open instance per profile.
@@ -76,6 +83,7 @@ pub struct PrivateCache {
     usage: Mutex<Usage>,
     generation: AtomicU64,
     enabled: AtomicBool,
+    cipher: Option<Arc<dyn CacheCipher>>,
 }
 
 struct Limits {
@@ -126,10 +134,27 @@ impl PrivateCache {
     /// 2,048 entries. The oldest stored entries are evicted to make room.
     /// The embedder may continue without a cache if opening fails.
     pub async fn open(profile_directory: impl AsRef<Path>) -> io::Result<Arc<Self>> {
-        Self::open_with_limits(profile_directory.as_ref(), PROFILE_LIMITS).await
+        Self::open_with_cipher(profile_directory.as_ref().to_path_buf(), None).await
     }
 
+    /// Store under `<profile_directory>/http-cache` with optional at-rest encryption.
+    pub async fn open_with_cipher(
+        profile_directory: PathBuf,
+        cipher: Option<Arc<dyn CacheCipher>>,
+    ) -> io::Result<Arc<Self>> {
+        Self::open_with_limits_and_cipher(&profile_directory, PROFILE_LIMITS, cipher).await
+    }
+
+    #[cfg(test)]
     async fn open_with_limits(profile_directory: &Path, limits: Limits) -> io::Result<Arc<Self>> {
+        Self::open_with_limits_and_cipher(profile_directory, limits, None).await
+    }
+
+    async fn open_with_limits_and_cipher(
+        profile_directory: &Path,
+        limits: Limits,
+        cipher: Option<Arc<dyn CacheCipher>>,
+    ) -> io::Result<Arc<Self>> {
         let _ = nagoya::runtime::background();
         let directory = profile_directory.join("http-cache");
         let bodies = directory.join("bodies");
@@ -176,6 +201,7 @@ impl PrivateCache {
             usage: Mutex::new(usage),
             generation: AtomicU64::new(0),
             enabled: AtomicBool::new(true),
+            cipher,
         };
         // Apply the quota to profiles created before these limits existed.
         cache.trim(0, 0).await?;
@@ -343,6 +369,13 @@ impl PrivateCache {
         Ok(response)
     }
 
+    fn storage_key(&self, raw_key: &str) -> String {
+        match &self.cipher {
+            Some(cipher) => cipher.hash_key(raw_key),
+            None => raw_key.to_owned(),
+        }
+    }
+
     async fn load(
         &self,
         request: &FetchRequest,
@@ -352,11 +385,23 @@ impl PrivateCache {
         if !self.enabled.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let Some(row) = self.table.select(key(request)) else {
+        let Some(row) = self.table.select(self.storage_key(&key(request))) else {
             return Ok(None);
         };
-        let stored_headers = decode_headers(&row.headers)?;
-        if fingerprint(headers, &stored_headers)?.as_ref() != Some(&row.variant) {
+        let (raw_headers, raw_variant) = if let Some(cipher) = &self.cipher {
+            let aad = [b"chuzz-cache-meta-v1:", row.key.as_bytes()].concat();
+            let Ok(h) = cipher.decrypt(&aad, &row.headers) else {
+                return Ok(None);
+            };
+            let Ok(v) = cipher.decrypt(&aad, &row.variant) else {
+                return Ok(None);
+            };
+            (h, v)
+        } else {
+            (row.headers.clone(), row.variant.clone())
+        };
+        let stored_headers = decode_headers(&raw_headers)?;
+        if fingerprint(headers, &stored_headers)?.as_ref() != Some(&raw_variant) {
             return Ok(None);
         }
         if !valid_file_name(&row.file) || row.body_length > MAX_BODY_BYTES as u64 {
@@ -375,6 +420,15 @@ impl PrivateCache {
         if body.len() as u64 != row.body_length {
             return Err(io::Error::other("cache body changed while reading"));
         }
+        let body = if let Some(cipher) = &self.cipher {
+            let aad = [b"chuzz-cache-body-v1:", row.file.as_bytes()].concat();
+            let Ok(plaintext) = cipher.decrypt(&aad, &body) else {
+                return Ok(None);
+            };
+            plaintext
+        } else {
+            body
+        };
         let status = StatusCode::from_u16(row.status).map_err(storage_error)?;
         let response = FetchResponse::new(request.url.clone(), status)
             .headers(stored_headers)
@@ -428,10 +482,11 @@ impl PrivateCache {
             return Ok(());
         }
 
-        let key = key(request);
-        if key.len() > MAX_KEY {
+        let raw_key = key(request);
+        if raw_key.len() > MAX_KEY {
             return Ok(());
         }
+        let key = self.storage_key(&raw_key);
         let policy = Policy::read(&response.headers);
         let variant = fingerprint(request_headers, &response.headers)?;
         let explicit = policy.max_age.is_some() || response.headers.contains_key("expires");
@@ -450,15 +505,34 @@ impl PrivateCache {
         let mut stored_headers = response.headers.clone();
         strip_hop_headers(&mut stored_headers);
         stored_headers.remove("set-cookie");
+        let file_name = Nanoid::<21, Base64UrlAlphabet>::new().to_string();
+        let encoded_headers = encode_headers(&stored_headers)?;
+        let raw_variant = variant.expect("cacheability checked the variant");
+        let (headers, variant, body_bytes) = if let Some(cipher) = &self.cipher {
+            let meta_aad = [b"chuzz-cache-meta-v1:", key.as_bytes()].concat();
+            let body_aad = [b"chuzz-cache-body-v1:", file_name.as_bytes()].concat();
+            let enc_headers = cipher
+                .encrypt(&meta_aad, &encoded_headers)
+                .map_err(io::Error::other)?;
+            let enc_variant = cipher
+                .encrypt(&meta_aad, &raw_variant)
+                .map_err(io::Error::other)?;
+            let enc_body = cipher
+                .encrypt(&body_aad, &response.body)
+                .map_err(io::Error::other)?;
+            (enc_headers, enc_variant, enc_body)
+        } else {
+            (encoded_headers, raw_variant, response.body.to_vec())
+        };
         let row = HttpCacheMetaRow {
             key,
-            file: Nanoid::<21, Base64UrlAlphabet>::new().to_string(),
+            file: file_name,
             status: response.status.as_u16(),
-            headers: encode_headers(&stored_headers)?,
-            variant: variant.expect("cacheability checked the variant"),
+            headers,
+            variant,
             stored: seconds(received),
             initial_age: initial_age(&response.headers, started, received),
-            body_length: response.body.len() as u64,
+            body_length: body_bytes.len() as u64,
         };
         let bytes = entry_bytes(&row);
         if bytes > self.limits.bytes || self.limits.entries == 0 {
@@ -482,7 +556,7 @@ impl PrivateCache {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        let written = file.write_all(&response.body).and_then(|_| file.sync_all());
+        let written = file.write_all(&body_bytes).and_then(|_| file.sync_all());
         drop(file);
         if let Err(error) = written {
             let _ = remove_file(&path);
@@ -596,7 +670,7 @@ impl PrivateCache {
         }
         for url in urls {
             for method in [Method::GET, Method::HEAD] {
-                self.evict(&key(&FetchRequest::get(url.clone()).method(method)))
+                self.evict(&self.storage_key(&key(&FetchRequest::get(url.clone()).method(method))))
                     .await?;
             }
         }
