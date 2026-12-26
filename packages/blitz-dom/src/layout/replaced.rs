@@ -86,17 +86,16 @@ pub fn replaced_measure_function(
         .or(image_context.inherent_ratio.filter(is_usable_ratio));
 
     // See https://www.w3.org/TR/css-sizing-3/#replaced-percentage-min-contribution
+    // Only the inline (width) axis compresses percentage max-size to 0 under
+    // MinContent probing; a percentage max-height against an indefinite
+    // containing block behaves as `none` (CSS 2.1 §10.7), never `0`.
     let basis_for_max_and_preferred = Size {
         width: if available_space.width == AvailableSpace::MinContent {
             Some(0.0)
         } else {
             parent_size.width
         },
-        height: if available_space.height == AvailableSpace::MinContent {
-            Some(0.0)
-        } else {
-            parent_size.height
-        },
+        height: parent_size.height,
     };
 
     // Resolve sizes
