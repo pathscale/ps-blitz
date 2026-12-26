@@ -970,11 +970,26 @@ impl ElementCx<'_, '_, '_> {
                 });
 
             let layout_scale = text_layout.layout.scale() as f64;
+            // Honor CSS Box Alignment (`align-content`) for inline roots such as
+            // `<button>` or fixed-height block containers.
+            let align_content = self.style.get_position().align_content.primary();
+            let y_align_px = if align_content == style::values::specified::align::AlignFlags::CENTER
+            {
+                let text_h_px = (text_layout.layout.height() as f64) * (self.scale / layout_scale);
+                (self.frame.content_box.height() - text_h_px).max(0.0) * 0.5
+            } else if align_content == style::values::specified::align::AlignFlags::END
+                || align_content == style::values::specified::align::AlignFlags::FLEX_END
+            {
+                let text_h_px = (text_layout.layout.height() as f64) * (self.scale / layout_scale);
+                (self.frame.content_box.height() - text_h_px).max(0.0)
+            } else {
+                0.0
+            };
             // Box offsets are CSS pixels; glyphs, backgrounds and selections
             // are in Parley's stored space. Convert only the latter, after
             // translating to the content origin.
             let transform = self.transform
-                * Affine::translate((pos.x * self.scale, pos.y * self.scale))
+                * Affine::translate((pos.x * self.scale, pos.y * self.scale + y_align_px))
                 * Affine::scale(self.scale / layout_scale);
 
             let y_clip =
