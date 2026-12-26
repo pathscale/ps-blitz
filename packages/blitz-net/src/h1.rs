@@ -977,6 +977,27 @@ fn decode_body(
         }
     }
     if encodings.is_empty() || encodings.iter().all(|encoding| encoding == "identity") {
+        if body.len() >= 1024 {
+            let content_type = headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+            if matches!(
+                content_type.as_deref(),
+                Some(
+                    "text/html"
+                        | "text/css"
+                        | "text/javascript"
+                        | "application/javascript"
+                        | "application/json"
+                        | "image/svg+xml"
+                        | "text/plain"
+                        | "application/xml"
+                )
+            ) {
+                headers.insert("x-blitz-wire-encoding", HeaderValue::from_static("identity"));
+            }
+        }
         return Ok(body);
     }
     let mut high_water = body.len();
