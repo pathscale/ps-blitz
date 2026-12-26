@@ -5031,6 +5031,12 @@ root={:?} root_right={root_right:.1} root_w={:.1} lines={} layout_scale={:.2} vp
             if !node.is_element() || node.flags.is_inline_root() {
                 return None;
             }
+            if node
+                .element_data()
+                .is_some_and(|el| crate::layout::replaced::is_replaced_element(&el.name.local))
+            {
+                return None;
+            }
             let display = node.primary_styles()?.clone_display();
             if !(display.outside() == DisplayOutside::Inline
                 && display.inside() == DisplayInside::Flow)
