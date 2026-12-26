@@ -38,7 +38,7 @@ mod provider_api;
 #[cfg(feature = "cookies")]
 pub use core::CookieJar;
 #[cfg(all(feature = "cache", not(target_arch = "wasm32")))]
-pub use core::PrivateCache;
+pub use core::{CacheCipher, PrivateCache};
 #[cfg(not(target_arch = "wasm32"))]
 pub use core::{
     ConnectOverride, HostStats, connection_stats, parse_connect_overrides, set_connect_overrides,
@@ -72,7 +72,7 @@ mod core {
     pub use blitz_traits::net::CookieJar;
 
     #[cfg(all(feature = "cache", not(target_arch = "wasm32")))]
-    pub use h1::cache::PrivateCache;
+    pub use h1::cache::{CacheCipher, PrivateCache};
 
     /// Why the strict TLS policy refused a connection.
     pub use blitz_traits::tls_policy::TlsPolicyError;
