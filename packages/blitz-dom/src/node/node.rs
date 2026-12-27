@@ -2030,6 +2030,7 @@ impl Node {
         scrollbar: &mut Option<crate::node::ScrollbarRef>,
         hits: &mut Option<Vec<HitResult>>,
     ) -> Option<HitResult> {
+        use style::computed_values::overflow_x::T as Overflow;
         use style::computed_values::pointer_events::T as PointerEvents;
         use style::computed_values::visibility::T as Visibility;
 
@@ -2144,14 +2145,43 @@ impl Node {
             }
         }
 
+        // Clip regular children and inline content to the padding box when
+        // overflow is clipped (hidden/clip/scroll/auto), matching blitz-paint's
+        // Overflow layer. Without this, negative-offset sprites inside
+        // `overflow: hidden` tiles (e.g. 3x3 image grids) steal hits from
+        // earlier siblings in reverse paint order.
+        let is_root_element = self
+            .parent
+            .is_none_or(|pid| matches!(self.with(pid).data, NodeData::Document(_)));
+        let (clips_x, clips_y) = if is_root_element {
+            (false, false)
+        } else if let Some(style) = self.primary_styles() {
+            let box_style = style.get_box();
+            (
+                !matches!(box_style.overflow_x, Overflow::Visible),
+                !matches!(box_style.overflow_y, Overflow::Visible),
+            )
+        } else {
+            (false, false)
+        };
+        let unscrolled_x = x - self.scroll_offset().x as f32;
+        let unscrolled_y = y - self.scroll_offset().y as f32;
+        let border = self.final_layout().border;
+        let clipped_for_children = (clips_x
+            && (unscrolled_x < border.left || unscrolled_x > size.width - border.right))
+            || (clips_y
+                && (unscrolled_y < border.top || unscrolled_y > size.height - border.bottom));
+
         // Regular children are already sorted into paint order during layout.
         // Test them from front to back, between the two hoisted z-index buckets.
-        for child_id in self.paint_children.borrow().iter().flatten().rev() {
-            if let Some(hit) = self
-                .with(*child_id)
-                .hit_inner_collect(x, y, scale, scrollbar, hits)
-            {
-                return Some(hit);
+        if !clipped_for_children {
+            for child_id in self.paint_children.borrow().iter().flatten().rev() {
+                if let Some(hit) = self
+                    .with(*child_id)
+                    .hit_inner_collect(x, y, scale, scrollbar, hits)
+                {
+                    return Some(hit);
+                }
             }
         }
 
@@ -2178,12 +2208,13 @@ impl Node {
 
         // Inline SVG descendants have image geometry instead of layout boxes.
         #[cfg(feature = "svg")]
-        if matches_self && let Some(hit) = self.hit_inline_svg(x, y, hits) {
+        if matches_self && !clipped_for_children && let Some(hit) = self.hit_inline_svg(x, y, hits)
+        {
             return Some(hit);
         }
 
         // Inline children
-        if self.flags.is_inline_root() {
+        if !clipped_for_children && self.flags.is_inline_root() {
             x -= self.final_layout().padding.left + self.final_layout().border.left;
             y -= self.final_layout().padding.top + self.final_layout().border.top;
             let element_data = &self.element_data().unwrap();
