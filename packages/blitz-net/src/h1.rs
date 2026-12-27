@@ -405,7 +405,7 @@ impl H1Client {
         let body = if wire.bodiless {
             wire.body
         } else {
-            decode_body(wire.body, &mut response_headers, &request.initiator)?
+            decode_body(wire.status, wire.body, &mut response_headers, &request.initiator)?
         };
         Ok(Some(
             FetchResponse::new(request.url.clone(), wire.status)
@@ -947,6 +947,7 @@ fn find(bytes: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(not(feature = "compression"))]
 fn decode_body(
+    _status: StatusCode,
     body: Bytes,
     _headers: &mut HeaderMap,
     _initiator: &blitz_traits::net::Initiator,
@@ -956,6 +957,7 @@ fn decode_body(
 
 #[cfg(feature = "compression")]
 fn decode_body(
+    status: StatusCode,
     mut body: Bytes,
     headers: &mut HeaderMap,
     initiator: &blitz_traits::net::Initiator,
@@ -977,7 +979,10 @@ fn decode_body(
         }
     }
     if encodings.is_empty() || encodings.iter().all(|encoding| encoding == "identity") {
-        if body.len() >= 1024 {
+        // Only flag genuinely large 2xx text/script documents served uncompressed.
+        // Non-2xx error/challenge pages (e.g. HTTP 429 /sorry/index) and small <8 KB
+        // stubs are routinely sent uncompressed even when Accept-Encoding is negotiated.
+        if status.is_success() && body.len() >= 8192 {
             let content_type = headers
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
