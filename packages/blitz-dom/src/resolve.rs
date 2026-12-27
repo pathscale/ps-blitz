@@ -1214,32 +1214,38 @@ impl BaseDocument {
     /// holds the layer: that runs before taffy, when every absolute position is
     /// still zero.
     pub(crate) fn correct_hoisted_fixed_positions(&mut self) {
-        if self.hoisted_fixed_parents.is_empty() {
+        if self.fixed_nodes.is_empty() {
             return;
         }
         let root_id = self.root_element().id;
         let root_abs = self.nodes[root_id].absolute_position(0.0, 0.0);
 
         let placements: Vec<(NodeId, NodeId)> = self
-            .hoisted_fixed_parents
+            .fixed_nodes
             .iter()
-            .filter_map(|(&node_id, &origin)| {
-                let host = self.nearest_stacking_context_ancestor(origin)?;
-                (host != root_id).then_some((node_id, host))
+            .map(|&node_id| {
+                let host = self
+                    .hoisted_fixed_parents
+                    .get(&node_id)
+                    .copied()
+                    .and_then(|origin| self.nearest_stacking_context_ancestor(origin))
+                    .unwrap_or(root_id);
+                (node_id, host)
             })
             .collect();
 
         for (node_id, host) in placements {
             let host_abs = self.nodes[host].absolute_position(0.0, 0.0);
-            let host_scroll = *self.nodes[host].scroll_offset();
             let Some(mut context) = self.nodes[host].stacking_context.take() else {
                 continue;
             };
             for child in context.children.iter_mut() {
                 if child.node_id == node_id {
+                    child.clip_ancestors.clear();
+                    child.clips.clear();
                     child.position = taffy::Point {
-                        x: root_abs.x - host_abs.x + host_scroll.x as f32,
-                        y: root_abs.y - host_abs.y + host_scroll.y as f32,
+                        x: root_abs.x - host_abs.x,
+                        y: root_abs.y - host_abs.y,
                     };
                 }
             }
