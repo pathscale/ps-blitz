@@ -1387,6 +1387,9 @@ impl BaseDocument {
     }
 
     pub fn set_sub_document(&mut self, node_id: NodeId, mut sub_document: Box<dyn Document>) {
+        if let Some(old) = self.nodes[node_id].subdoc_mut() {
+            old.inner_mut().prepare_teardown();
+        }
         sub_document
             .inner_mut()
             .set_window_focused(self.document_window_focused);
