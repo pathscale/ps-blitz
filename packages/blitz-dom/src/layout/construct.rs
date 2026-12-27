@@ -1394,13 +1394,23 @@ pub(crate) fn build_inline_layout_into(
     // Create a parley tree builder
     let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
 
-    // Set whitespace collapsing mode
+    // Parley's `WhiteSpaceCollapse::Collapse` trims both ends of every style span,
+    // which drops spaces around inline elements (`more. <em>Google</em> has` ->
+    // `more.Googlehas`) because each text node and inline element pushes its own
+    // style span. Keep Parley in Preserve mode and collapse whitespace across the
+    // whole inline formatting context here.
     let collapse_mode = root_node_style
         .as_ref()
         .map(|s| s.get_inherited_text().white_space_collapse)
         .map(stylo_to_parley::white_space_collapse)
         .unwrap_or(WhiteSpaceCollapse::Collapse);
-    builder.set_white_space_mode(collapse_mode);
+    builder.set_white_space_mode(WhiteSpaceCollapse::Preserve);
+
+    let mut ws = InlineWhitespaceState {
+        at_line_start: true,
+        pending_space: false,
+        scratch: String::new(),
+    };
 
     let text_transform = root_node_style
         .as_ref()
@@ -1424,10 +1434,14 @@ pub(crate) fn build_inline_layout_into(
                 let mut marker_style = parley_style.clone();
                 marker_style.font_family = BULLET_FONT_FAMILY.into();
                 builder.push_style_span(marker_style);
-                builder.push_text(&format!("{char} "));
+                builder.push_text(&char.to_string());
                 builder.pop_style_span();
+                ws.at_line_start = false;
+                ws.pending_space = true;
             }
-            Marker::String(str) => builder.push_text(str),
+            Marker::String(str) => {
+                ws.push_text(&mut builder, str, collapse_mode);
+            }
         }
     };
 
@@ -1440,6 +1454,7 @@ pub(crate) fn build_inline_layout_into(
             collapse_mode,
             text_transform,
             root_line_height,
+            &mut ws,
         );
     }
     for child_id in root_node.layout_dom_children().iter().copied() {
@@ -1451,6 +1466,7 @@ pub(crate) fn build_inline_layout_into(
             collapse_mode,
             text_transform,
             root_line_height,
+            &mut ws,
         );
     }
     if let Some(after_id) = root_node.after() {
@@ -1462,6 +1478,7 @@ pub(crate) fn build_inline_layout_into(
             collapse_mode,
             text_transform,
             root_line_height,
+            &mut ws,
         );
     }
 
@@ -1471,6 +1488,70 @@ pub(crate) fn build_inline_layout_into(
     text_layout.laid_out_at = None;
     return;
 
+    struct InlineWhitespaceState {
+        at_line_start: bool,
+        pending_space: bool,
+        scratch: String,
+    }
+
+    impl InlineWhitespaceState {
+        fn push_text(
+            &mut self,
+            builder: &mut TreeBuilder<TextBrush>,
+            text: &str,
+            mode: WhiteSpaceCollapse,
+        ) {
+            match mode {
+                WhiteSpaceCollapse::Preserve => {
+                    if self.pending_space {
+                        builder.push_text(" ");
+                        self.pending_space = false;
+                    }
+                    if !text.is_empty() {
+                        builder.push_text(text);
+                        self.at_line_start = text.ends_with('\n');
+                    }
+                }
+                WhiteSpaceCollapse::Collapse => {
+                    self.scratch.clear();
+                    for c in text.chars() {
+                        if c.is_ascii_whitespace() {
+                            if !self.at_line_start {
+                                self.pending_space = true;
+                            }
+                        } else {
+                            if self.pending_space {
+                                self.scratch.push(' ');
+                                self.pending_space = false;
+                            }
+                            self.scratch.push(c);
+                            self.at_line_start = false;
+                        }
+                    }
+                    if !self.scratch.is_empty() {
+                        builder.push_text(&self.scratch);
+                    }
+                }
+            }
+        }
+
+        fn push_break(&mut self, builder: &mut TreeBuilder<TextBrush>) {
+            self.pending_space = false;
+            self.at_line_start = true;
+            builder.push_text("\n");
+        }
+
+        fn before_inline_box(&mut self, builder: &mut TreeBuilder<TextBrush>, kind: InlineBoxKind) {
+            if kind == InlineBoxKind::InFlow {
+                if self.pending_space {
+                    builder.push_text(" ");
+                    self.pending_space = false;
+                }
+                self.at_line_start = false;
+            }
+        }
+    }
+
     fn build_inline_layout_recursive(
         builder: &mut TreeBuilder<TextBrush>,
         nodes: &crate::NodeTree,
@@ -1479,6 +1560,7 @@ pub(crate) fn build_inline_layout_into(
         collapse_mode: WhiteSpaceCollapse,
         parent_text_transform: TextTransform,
         root_line_height: f32,
+        ws: &mut InlineWhitespaceState,
     ) {
         let node = &nodes[node_id];
 
@@ -1493,7 +1575,6 @@ pub(crate) fn build_inline_layout_into(
             .map(|s| s.clone_white_space_collapse())
             .map(stylo_to_parley::white_space_collapse)
             .unwrap_or(collapse_mode);
-        builder.set_white_space_mode(collapse_mode);
 
         let text_transform = style
             .map(|s| s.clone_text_transform() & TextTransform::CASE_TRANSFORMS)
@@ -1540,6 +1621,7 @@ pub(crate) fn build_inline_layout_into(
                                 collapse_mode,
                                 text_transform,
                                 root_line_height,
+                                ws,
                             );
                         }
                     }
@@ -1551,6 +1633,7 @@ pub(crate) fn build_inline_layout_into(
                             || *tag_name == local_name!("textarea")
                             || *tag_name == local_name!("button")
                         {
+                            ws.before_inline_box(builder, box_kind);
                             builder.push_inline_box(InlineBox {
                                 id: node_id.as_u64(),
                                 kind: box_kind,
@@ -1564,10 +1647,8 @@ pub(crate) fn build_inline_layout_into(
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             // TODO: update span id for br spans
                             builder.push_style_modification_span(&[]);
-                            builder.set_white_space_mode(WhiteSpaceCollapse::Preserve);
-                            builder.push_text("\n");
+                            ws.push_break(builder);
                             builder.pop_style_span();
-                            builder.set_white_space_mode(collapse_mode);
                         } else {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             let mut style = node
@@ -1600,6 +1681,7 @@ pub(crate) fn build_inline_layout_into(
                                     collapse_mode,
                                     text_transform,
                                     root_line_height,
+                                    ws,
                                 );
                             }
 
@@ -1612,6 +1694,7 @@ pub(crate) fn build_inline_layout_into(
                                     collapse_mode,
                                     text_transform,
                                     root_line_height,
+                                    ws,
                                 );
                             }
                             if let Some(after_id) = node.after() {
@@ -1623,6 +1706,7 @@ pub(crate) fn build_inline_layout_into(
                                     collapse_mode,
                                     text_transform,
                                     root_line_height,
+                                    ws,
                                 );
                             }
 
@@ -1631,6 +1715,7 @@ pub(crate) fn build_inline_layout_into(
                     }
                     // Inline box
                     (_, _) => {
+                        ws.before_inline_box(builder, box_kind);
                         builder.push_inline_box(InlineBox {
                             id: node_id.as_u64(),
                             kind: box_kind,
@@ -1654,13 +1739,15 @@ pub(crate) fn build_inline_layout_into(
                 // TODO: optimize case transforms to be non-allocating
                 match parent_text_transform {
                     TextTransform::UPPERCASE => {
-                        builder.push_text(&data.content.to_uppercase());
+                        let upper = data.content.to_uppercase();
+                        ws.push_text(builder, &upper, collapse_mode);
                     }
                     TextTransform::LOWERCASE => {
-                        builder.push_text(&data.content.to_lowercase());
+                        let lower = data.content.to_lowercase();
+                        ws.push_text(builder, &lower, collapse_mode);
                     }
                     _ => {
-                        builder.push_text(&data.content);
+                        ws.push_text(builder, &data.content, collapse_mode);
                     }
                 }
                 builder.pop_style_span();
