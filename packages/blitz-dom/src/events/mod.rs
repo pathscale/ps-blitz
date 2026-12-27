@@ -20,10 +20,11 @@ use crate::{BaseDocument, events::pointer::handle_wheel};
 fn adjust_coords_for_subdocument(
     coords: &mut PointerCoords,
     content_offset: Point<f32>,
+    scale: Point<f32>,
     child_viewport_scroll: Point<f64>,
 ) {
-    coords.client_x = coords.page_x - content_offset.x;
-    coords.client_y = coords.page_y - content_offset.y;
+    coords.client_x = (coords.page_x - content_offset.x) / scale.x;
+    coords.client_y = (coords.page_y - content_offset.y) / scale.y;
     coords.page_x = coords.client_x + child_viewport_scroll.x as f32;
     coords.page_y = coords.client_y + child_viewport_scroll.y as f32;
 }
@@ -31,27 +32,28 @@ fn adjust_coords_for_subdocument(
 fn map_dom_event_to_ui_event(
     event: &mut DomEvent,
     node_offset: Point<f32>,
+    scale: Point<f32>,
     viewport_scroll: Point<f64>,
 ) -> Option<UiEvent> {
     // TODO: eliminate clone
     match event.data.clone() {
         DomEventData::PointerMove(mut event) => {
-            adjust_coords_for_subdocument(&mut event.coords, node_offset, viewport_scroll);
+            adjust_coords_for_subdocument(&mut event.coords, node_offset, scale, viewport_scroll);
             Some(UiEvent::PointerMove(event))
         }
         // A submission belongs to the document that owns the form, so there is
         // nothing to forward into a sub-document.
         DomEventData::Submit(_) => None,
         DomEventData::PointerDown(mut event) => {
-            adjust_coords_for_subdocument(&mut event.coords, node_offset, viewport_scroll);
+            adjust_coords_for_subdocument(&mut event.coords, node_offset, scale, viewport_scroll);
             Some(UiEvent::PointerDown(event))
         }
         DomEventData::PointerUp(mut event) => {
-            adjust_coords_for_subdocument(&mut event.coords, node_offset, viewport_scroll);
+            adjust_coords_for_subdocument(&mut event.coords, node_offset, scale, viewport_scroll);
             Some(UiEvent::PointerUp(event))
         }
         DomEventData::PointerCancel(mut event) => {
-            adjust_coords_for_subdocument(&mut event.coords, node_offset, viewport_scroll);
+            adjust_coords_for_subdocument(&mut event.coords, node_offset, scale, viewport_scroll);
             Some(UiEvent::PointerCancel(event))
         }
 
@@ -90,7 +92,7 @@ fn map_dom_event_to_ui_event(
         DomEventData::DoubleClick(_) => None,
         DomEventData::Input(_) | DomEventData::Change(_) => None,
         DomEventData::Wheel(mut data) => {
-            adjust_coords_for_subdocument(&mut data.coords, node_offset, viewport_scroll);
+            adjust_coords_for_subdocument(&mut data.coords, node_offset, scale, viewport_scroll);
             Some(UiEvent::Wheel(data))
         }
         DomEventData::Scroll(_) => None,
@@ -107,24 +109,31 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
     mut dispatch_event: F,
 ) {
     let target_node_id = event.target;
-    // Match blitz-paint's transformed origin (including ancestor CSS transforms
-    // and position:fixed placement) when translating pointer coordinates into
-    // subdocuments such as iframes.
-    let transformed_pos = doc.get_client_bounding_rect(target_node_id).map(|rect| {
-        let scroll = doc.viewport_scroll();
-        Point {
-            x: (rect.x + scroll.x) as f32,
-            y: (rect.y + scroll.y) as f32,
-        }
-    });
+    // Match blitz-paint's transformed origin and scale (including ancestor CSS
+    // zoom/transforms and position:fixed placement) when translating pointer
+    // coordinates into subdocuments such as iframes or mounted browser tabs.
+    let transformed_rect = doc.get_client_bounding_rect(target_node_id);
+    let scroll = doc.viewport_scroll();
     let Some(node) = doc.get_node_mut(target_node_id) else {
         return;
     };
-    let pos = transformed_pos.unwrap_or_else(|| node.absolute_position(0.0, 0.0));
     let layout = *node.final_layout();
+    let scale = match transformed_rect {
+        Some(rect) if layout.size.width > 0.0 && layout.size.height > 0.0 => Point {
+            x: (rect.width as f32 / layout.size.width).max(1e-4),
+            y: (rect.height as f32 / layout.size.height).max(1e-4),
+        },
+        _ => Point { x: 1.0, y: 1.0 },
+    };
+    let pos = transformed_rect
+        .map(|rect| Point {
+            x: (rect.x + scroll.x) as f32,
+            y: (rect.y + scroll.y) as f32,
+        })
+        .unwrap_or_else(|| node.absolute_position(0.0, 0.0));
     let content_pos = Point {
-        x: pos.x + layout.border.left + layout.padding.left,
-        y: pos.y + layout.border.top + layout.padding.top,
+        x: pos.x + (layout.border.left + layout.padding.left) * scale.x,
+        y: pos.y + (layout.border.top + layout.padding.top) * scale.y,
     };
 
     // Whether this event can move the caret/selection (or change the text) of a text input,
@@ -148,7 +157,7 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
             &event.data,
             DomEventData::PointerDown(_) | DomEventData::PointerUp(_)
         );
-        let ui_event = map_dom_event_to_ui_event(event, content_pos, viewport_scroll);
+        let ui_event = map_dom_event_to_ui_event(event, content_pos, scale, viewport_scroll);
 
         if let Some(ui_event) = ui_event {
             sub_doc.handle_ui_event(ui_event);
@@ -178,7 +187,7 @@ pub(crate) fn handle_dom_event<F: FnMut(DomEvent)>(
             DomEventData::PointerDown(_) | DomEventData::PointerUp(_)
         );
         let viewport_scroll = Point { x: 0.0, y: 0.0 };
-        let ui_event = map_dom_event_to_ui_event(event, content_pos, viewport_scroll);
+        let ui_event = map_dom_event_to_ui_event(event, content_pos, scale, viewport_scroll);
 
         if let Some(ui_event) = ui_event {
             widget_data.widget.handle_event(&ui_event);
