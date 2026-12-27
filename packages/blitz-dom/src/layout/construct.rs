@@ -1151,6 +1151,15 @@ fn collect_complex_layout_children_inner(
 }
 
 fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multiline: bool) {
+    let needs_init = doc.nodes[input_element_id]
+        .element_data()
+        .is_some_and(|el| !matches!(el.special_data, SpecialElementData::TextInput(_)));
+    let initial_textarea_text = if needs_init && is_multiline {
+        Some(doc.nodes[input_element_id].text_content())
+    } else {
+        None
+    };
+
     let node = &mut doc.nodes[input_element_id];
     let parley_style = node
         .primary_styles()
@@ -1163,7 +1172,11 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
     if !matches!(element.special_data, SpecialElementData::TextInput(_)) {
         let mut text_input_data = TextInputData::new(is_multiline);
         let editor = &mut text_input_data.editor;
-        editor.set_text(element.attr(local_name!("value")).unwrap_or(""));
+        if let Some(text) = initial_textarea_text.as_deref() {
+            editor.set_text(text);
+        } else {
+            editor.set_text(element.attr(local_name!("value")).unwrap_or(""));
+        }
         element.special_data = SpecialElementData::TextInput(text_input_data);
     }
 
