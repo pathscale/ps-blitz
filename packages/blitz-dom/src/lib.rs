@@ -104,6 +104,7 @@ pub use crate::node::{
 pub use blitz_traits::node_id::NodeId;
 pub use config::{DocumentConfig, StyleThreading};
 pub use document::{
+    PresentationMemoryStats,
     AnimationPacing, BaseDocument, CssAnimationEvent, DocGuard, DocGuardMut, Document,
     PlainDocument, PreClickActivation,
 };

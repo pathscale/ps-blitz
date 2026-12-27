@@ -702,6 +702,41 @@ fn incremental_layout_default() -> bool {
     )
 }
 
+/// Lightweight snapshot of presentation-layer memory owned by a [`BaseDocument`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PresentationMemoryStats {
+    pub nodes_count: usize,
+    pub nodes_bytes: usize,
+    pub images_count: usize,
+    pub images_bytes: usize,
+    pub stylesheets_count: usize,
+}
+
+impl BaseDocument {
+    /// Estimates the presentation-layer memory held by this document (DOM nodes,
+    /// decoded raster images, and stylesheets).
+    pub fn presentation_memory_stats(&self) -> PresentationMemoryStats {
+        let nodes_count = self.nodes.len();
+        let nodes_bytes = nodes_count * std::mem::size_of::<Node>();
+        let mut images_count = 0usize;
+        let mut images_bytes = 0usize;
+        for image in self.image_cache.values() {
+            images_count += 1;
+            if let ImageData::Raster(raster) = image {
+                images_bytes += raster.data.data().len();
+            }
+        }
+        let stylesheets_count = self.ua_stylesheets.len() + self.adopted_stylesheets.len();
+        PresentationMemoryStats {
+            nodes_count,
+            nodes_bytes,
+            images_count,
+            images_bytes,
+            stylesheets_count,
+        }
+    }
+}
+
 impl BaseDocument {
     /// Create a new (empty) [`BaseDocument`] with the specified configuration
     pub fn new(config: DocumentConfig) -> Self {
