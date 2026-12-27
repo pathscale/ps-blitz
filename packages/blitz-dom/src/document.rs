@@ -4323,7 +4323,18 @@ impl BaseDocument {
             return Some(CursorIcon::Default);
         }
 
-        let Some(style) = node.primary_styles() else {
+        // Text nodes carry no computed styles of their own (`primary_styles()` is
+        // `None`). Fall back to the parent element / canonical hover element so
+        // hovering text inside `<a>` links or selectable text resolves `cursor`
+        // and `is_link()` instead of returning `CursorIcon::Default`.
+        let style_node = if node.primary_styles().is_some() {
+            node
+        } else if let Some(parent_id) = node.parent.or_else(|| self.get_hover_node_id()) {
+            &self.nodes[parent_id]
+        } else {
+            return Some(CursorIcon::Default);
+        };
+        let Some(style) = style_node.primary_styles() else {
             return Some(CursorIcon::Default);
         };
         let user_select = style.clone_user_select();
@@ -4335,7 +4346,7 @@ impl BaseDocument {
         }
 
         // Return text cursor for text inputs
-        if node
+        if style_node
             .element_data()
             .is_some_and(|e| e.text_input_data().is_some())
         {
@@ -4343,13 +4354,17 @@ impl BaseDocument {
         }
 
         // Use "pointer" cursor if any ancestor is a link
-        let mut maybe_node = Some(node);
-        while let Some(node) = maybe_node {
-            if node.is_link() {
+        let mut maybe_node = Some(style_node);
+        while let Some(current) = maybe_node {
+            if current.is_link() {
                 return Some(CursorIcon::Pointer);
             }
 
-            maybe_node = node.layout_parent.get().map(|node_id| node.with(node_id));
+            maybe_node = current
+                .layout_parent
+                .get()
+                .or(current.parent)
+                .map(|node_id| current.with(node_id));
         }
 
         // Return text cursor for text nodes
