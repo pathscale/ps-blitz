@@ -4594,11 +4594,13 @@ impl BaseDocument {
 
         let has_changed = self.viewport_scroll != initial;
         if has_changed {
-            self.layout_clean = false;
             // The viewport is the scrollport a page-level sticky box is held
             // against, and the containing block a fixed box is pinned to, so
             // both move with this and not with the next relayout. See
             // `resolve_sticky_positions` and `resolve_fixed_positions`.
+            // Do not clear `layout_clean` here: scrolling does not change box
+            // sizes or flow layout, and clearing it forces a full Taffy
+            // relayout on every wheel tick.
             self.resolve_positioned_scroll();
         }
         has_changed
@@ -4623,10 +4625,11 @@ impl BaseDocument {
     }
 
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
-        if self.viewport_scroll != scroll {
-            self.layout_clean = false;
-        }
+        let changed = self.viewport_scroll != scroll;
         self.viewport_scroll = scroll;
+        if changed && self.layout_clean {
+            self.resolve_positioned_scroll();
+        }
     }
 
     /// Find the node targeted by a URL fragment (the `#...` part of a URL).
