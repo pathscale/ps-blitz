@@ -377,8 +377,9 @@ impl BaseDocument {
     }
 
     pub fn make_constructed_stylesheet(&self, css: &str) -> DocumentStyleSheet {
+        let css = crate::document::preprocess_container_queries(css);
         DocumentStyleSheet(style::servo_arc::Arc::new(Stylesheet::from_str(
-            css,
+            css.as_ref(),
             self.url.url_extra_data(),
             Origin::Author,
             style::servo_arc::Arc::new(self.guard.wrap(style::media_queries::MediaList::empty())),
