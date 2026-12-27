@@ -253,8 +253,9 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
         // NOTE(Nico): I don't *think* external stylesheets should have HTML entities escaped
         // let escaped_css = html_escape::decode_html_entities(css);
 
+        let css = crate::document::preprocess_container_queries(css);
         let sheet = Stylesheet::from_str(
-            css,
+            css.as_ref(),
             self.data.source_url.clone().into(),
             Origin::Author,
             ServoArc::new(self.data.guard.wrap(MediaList::empty())),
@@ -356,8 +357,9 @@ impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
         // NOTE(Nico): I don't *think* external stylesheets should have HTML entities escaped
         // let escaped_css = html_escape::decode_html_entities(css);
 
+        let css = crate::document::preprocess_container_queries(css);
         let sheet = ServoArc::new(Stylesheet::from_str(
-            css,
+            css.as_ref(),
             UrlExtraData(self.data.url.clone()),
             Origin::Author,
             self.data.media.clone(),

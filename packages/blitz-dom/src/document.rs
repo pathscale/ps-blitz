@@ -3027,8 +3027,109 @@ impl BaseDocument {
             disabled: AtomicBool::new(false),
         }))
     }
+}
 
+/// Translates size-based `@container [<name>] (<query>)` rules into `@media (<query>)`
+/// when Stylo is built without the `gecko` feature (`stylo 0.20` gates `@container`
+/// parsing behind `cfg!(feature = "gecko")`, silently discarding every `@container`
+/// block in Servo mode). Returns `Cow::Borrowed` with zero allocation when the
+/// stylesheet contains no `@container` rules.
+pub(crate) fn preprocess_container_queries(css: &str) -> std::borrow::Cow<'_, str> {
+    if !css.contains("@container") {
+        return std::borrow::Cow::Borrowed(css);
+    }
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut last = 0;
+    while i < len {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+            }
+            b'@' if bytes[i..].starts_with(b"@container") => {
+                let after = i + "@container".len();
+                let boundary = after == len
+                    || !(bytes[after].is_ascii_alphanumeric()
+                        || bytes[after] == b'-'
+                        || bytes[after] == b'_');
+                if !boundary {
+                    i = after;
+                    continue;
+                }
+                let mut j = after;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                // Optional container name (e.g. `srp`), stopping before `(` or `not`/`and`/`or`.
+                let name_start = j;
+                while j < len
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_')
+                {
+                    j += 1;
+                }
+                let word = &css[name_start..j];
+                let cond_start = if word.is_empty()
+                    || word.eq_ignore_ascii_case("not")
+                    || word.eq_ignore_ascii_case("and")
+                    || word.eq_ignore_ascii_case("or")
+                {
+                    name_start
+                } else {
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    j
+                };
+                // Only rewrite when the prelude starts a size query `(min-width/max-width/width...)`
+                // and not a `style(...)` query.
+                if cond_start < len
+                    && (bytes[cond_start] == b'('
+                        || css[cond_start..].starts_with("not ")
+                        || css[cond_start..].starts_with("not("))
+                    && !css[cond_start..].starts_with("style(")
+                {
+                    out.push_str(&css[last..i]);
+                    out.push_str("@media ");
+                    last = cond_start;
+                    i = cond_start;
+                } else {
+                    i = after;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if last == 0 {
+        return std::borrow::Cow::Borrowed(css);
+    }
+    out.push_str(&css[last..]);
+    std::borrow::Cow::Owned(out)
+}
+
+impl BaseDocument {
     pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
+        let css = preprocess_container_queries(css.as_ref());
         let data = Stylesheet::from_str(
             css.as_ref(),
             self.url.url_extra_data(),
